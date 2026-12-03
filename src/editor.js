@@ -187,6 +187,32 @@ const ExtraShortcuts = Extension.create({
   },
 })
 
+// 列表退格：符合常规 Markdown 编辑习惯（AC-E18）
+// - 空列表项上按 Backspace：退出列表变回正文（嵌套列表先退回上一级）
+// - 列表第一项行首按 Backspace：同样退回正文；其他项与上一项合并交给默认行为
+const ListBackspace = Extension.create({
+  name: 'listBackspace',
+  addKeyboardShortcuts() {
+    return {
+      Backspace: () => {
+        const { selection } = this.editor.state
+        if (!selection.empty) return false
+        const $from = selection.$from
+        for (let d = $from.depth; d > 0; d--) {
+          const node = $from.node(d)
+          if (node.type.name !== 'listItem' && node.type.name !== 'taskItem') continue
+          // 光标必须在该列表项的第一个子块行首
+          if ($from.parentOffset !== 0 || $from.index(d) !== 0) return false
+          const first = $from.index(d - 1) === 0
+          if (!first && node.textContent.length > 0) return false
+          return this.editor.commands.liftListItem(node.type.name)
+        }
+        return false
+      },
+    }
+  },
+})
+
 // 清单也使用紧凑列表（tiptap-markdown 默认只处理无序/有序列表），保证清单项之间不插入空行
 const TaskListTight = Extension.create({
   name: 'taskListTight',
@@ -364,6 +390,7 @@ export function createEditor({ element, bubbleElement, onUpdate, onSelection, on
       LocalImage.configure({ inline: true, allowBase64: true }),
       LabeledCodeBlock.configure({ lowlight: lowlightNoAuto, defaultLanguage: null }),
       ExtraShortcuts,
+      ListBackspace,
       TaskListTight,
       Subscript,
       Superscript,

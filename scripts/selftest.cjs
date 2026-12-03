@@ -892,7 +892,7 @@ app.on('browser-window-created', (_e, win) => {
           f23.name === '开篇 2.md' && !f23.dirty && f23.files.includes('开篇 2.md'),
         { name: f23.name, dirty: f23.dirty, files: f23.files, firstLen: firstDisk.length, secondLen: secondDisk ? secondDisk.length : null })
 
-      // AC-F26 标题命名的清洗与兜底：代码块里的 # 不算标题、格式符号和非法字符去掉、纯符号/无标题退回「未命名.md」、超长截断
+      // AC-F26 标题命名的清洗与兜底：代码块里的 # 不算标题、格式符号和非法字符去掉、没有标题用第一行文字、纯符号退回「未命名.md」、超长截断
       const md26 = '```js\n# 注释不是标题\n```\n\n# **第一章**：开始\n\n正文\n'
       await menuKey('CmdOrCtrl+N')
       await wait(400)
@@ -917,13 +917,33 @@ app.on('browser-window-created', (_e, win) => {
       await menuKey('CmdOrCtrl+S')
       await wait(800)
       const f26c = await js(`return { name: document.getElementById('docName').textContent, dirty: T.dirty() }`)
-      const f26cDisk = fs.existsSync(path.join(vDir, '未命名.md')) ? fs.readFileSync(path.join(vDir, '未命名.md'), 'utf8') : null
-      check('AC-F26', '标题命名的清洗与兜底：代码块里的 # 不算标题；「# **第一章**：开始」→「第一章 开始.md」；超长标题截断到 60 字；标题只剩符号时退回「未命名.md」',
+      const f26cDisk = fs.existsSync(path.join(vDir, '正文.md')) ? fs.readFileSync(path.join(vDir, '正文.md'), 'utf8') : null
+
+      // 没有 Markdown 标题时用第一行文字做文件名（2026-12-03 试用反馈）
+      await menuKey('CmdOrCtrl+N')
+      await wait(400)
+      await js(`window.__test.loadDoc({ path: null, name: '未命名.md', content: ${JSON.stringify('第一行文字\n\n正文\n')} }); await T.sleep(400); return true`)
+      await menuKey('CmdOrCtrl+S')
+      await wait(800)
+      const f26d = await js(`return { name: document.getElementById('docName').textContent, dirty: T.dirty() }`)
+      const f26dDisk = fs.existsSync(path.join(vDir, '第一行文字.md')) ? fs.readFileSync(path.join(vDir, '第一行文字.md'), 'utf8') : null
+
+      // 全篇只有符号：仍然退回「未命名.md」
+      await menuKey('CmdOrCtrl+N')
+      await wait(400)
+      await js(`window.__test.loadDoc({ path: null, name: '未命名.md', content: ${JSON.stringify('---\n\n***\n')} }); await T.sleep(400); return true`)
+      await menuKey('CmdOrCtrl+S')
+      await wait(800)
+      const f26e = await js(`return { name: document.getElementById('docName').textContent, dirty: T.dirty() }`)
+
+      check('AC-F26', '标题命名的清洗与兜底：代码块里的 # 不算标题；「# **第一章**：开始」→「第一章 开始.md」；超长标题截断到 60 字；没有标题时用第一行文字；全篇只有符号时退回「未命名.md」',
         f26a.name === '第一章 开始.md' && !!f26aDisk && f26aDisk.includes('第一章') && !f26a.dirty &&
           !!longFile && longFile.length === '长'.repeat(60).length + 3 && f26b.name === longFile && !f26b.dirty &&
-          f26c.name === '未命名.md' && !!f26cDisk && f26cDisk.includes('正文') && !f26c.dirty &&
+          f26c.name === '正文.md' && !!f26cDisk && f26cDisk.includes('正文') && !f26c.dirty &&
+          f26d.name === '第一行文字.md' && !!f26dDisk && f26dDisk.includes('正文') && !f26d.dirty &&
+          /^未命名( \d+)?\.md$/.test(f26e.name) && !f26e.dirty &&
           !fs.existsSync(path.join(vDir, '注释不是标题.md')),
-        { cleaned: f26a, cleanedDiskLen: f26aDisk ? f26aDisk.length : null, longName: longFile, longTitleLen: f26b.name.length, fallback: f26c })
+        { cleaned: f26a, cleanedDiskLen: f26aDisk ? f26aDisk.length : null, longName: longFile, longTitleLen: f26b.name.length, fallback: f26c, plainFirstLine: f26d, symbolsOnly: f26e })
 
       // AC-F25 保存后篇目树按新文件刷新，两篇都能点开；window.__test.folderNav 里能查到该文件夹
       const f25 = await js(`return {
@@ -985,8 +1005,14 @@ app.on('browser-window-created', (_e, win) => {
         li.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 260, clientY: 240 }))
         await T.sleep(200)
         return !!document.querySelector('.files-menu')`)
-      const f28menu = await js(`return document.querySelector('.files-menu button')?.textContent || null`)
-      await js(`document.querySelector('.files-menu button').click(); await T.sleep(300); return true`)
+      const f28menu = await js(`return [...document.querySelectorAll('.files-menu button')].map((x) => x.textContent)`)
+      await js(`
+        const btn = [...document.querySelectorAll('.files-menu button')].find((x) => x.textContent === '重命名')
+        if (!btn) throw new Error('右键菜单里没有「重命名」')
+        btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+        if (document.body.contains(btn)) btn.click()
+        await T.sleep(300)
+        return true`)
       const f28input = await js(`const i = document.querySelector('.file-rename')
         return { has: !!i, value: i ? i.value : null, focused: i === document.activeElement }`)
       await fillName('.file-rename', '篇目改名')
@@ -1001,7 +1027,7 @@ app.on('browser-window-created', (_e, win) => {
       const f28oldGone = !fs.existsSync(path.join(vDir, '开篇 2.md'))
       const f28newDisk = fs.existsSync(path.join(vDir, '篇目改名.md'))
       check('AC-F28', '篇目树右键文件显示「重命名」，就地输入后磁盘文件名和列表一起更新，当前打开的那篇不受影响',
-        f28menu === '重命名' && f28input.has && f28input.value === '开篇 2' && f28input.focused &&
+        f28menu.includes('打开文件位置') && f28menu.includes('重命名') && f28input.has && f28input.value === '开篇 2' && f28input.focused &&
           f28.files.includes('篇目改名.md') && !f28.files.includes('开篇 2.md') && !f28.menu && !f28.input &&
           f28.name === '改名后.md' && f28oldGone && f28newDisk,
         { menu: f28menu, input: f28input, after: f28, oldGone: f28oldGone, newDisk: f28newDisk })
@@ -1034,21 +1060,142 @@ app.on('browser-window-created', (_e, win) => {
           f29.files.includes('非法 名字 测试.md') && f29disk,
         { exists: f29exists, oldKept: f29oldKept, illegal: f29, disk: f29disk })
 
+      // AC-F30 子文件夹右键「新建文章」：Ctrl+S 存进该子文件夹，篇目树自动展开并选中（2026-12-03 试用反馈）
+      const subDir = path.join(vDir, '子文件夹')
+      fs.mkdirSync(subDir, { recursive: true })
+      fs.writeFileSync(path.join(subDir, '旧文.md'), '# 旧文\n\n原有内容', 'utf8')
+      await js(`await window.__test.folderNav.setDir(${JSON.stringify(vDir)}, { root: true }); await T.sleep(500); return true`)
+      // 先在阅读模式下新建：新文档必须回到编辑模式、光标在正文里，否则打不了字（2026-12-03 试用反馈）
+      await js(`T.click('.mode-switch .seg-item[data-value="read"]'); await T.sleep(300); return true`)
+      const f30read = await js(`return { mode: window.__test.state.mode, editable: window.__editor.isEditable }`)
+      const f30menu = await js(`
+        const li = [...document.querySelectorAll('#filesList .folder-item')].find((x) => /子文件夹$/.test(x.dataset.path || ''))
+        if (!li) return { label: null, error: '篇目树里没有这个子文件夹' }
+        li.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 240, clientY: 240 }))
+        await T.sleep(200)
+        const btn = [...document.querySelectorAll('.files-menu button')].find((x) => x.textContent === '新建文章')
+        const label = btn ? btn.textContent : null
+        // 模拟真实鼠标：先 mousedown 再 click；菜单不能在 mousedown 时就把自己删掉（2026-12-03 试用反馈）
+        if (btn) btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+        const alive = !!btn && document.body.contains(btn)
+        if (alive) btn.click()
+        return { label, alive, error: btn ? null : '右键菜单里没有「新建文章」' }
+      `)
+      await wait(500)
+      // 不手动放置光标，验证新建后直接可以打字
+      const f30mode = await js(`return {
+        mode: window.__test.state.mode,
+        editable: window.__editor.isEditable,
+        focused: document.getElementById('editor').contains(document.activeElement),
+      }`)
+      await type('# 子目录新文章\n写在子文件夹里')
+      const boxBefore30 = fake.box.length
+      await menuKey('CmdOrCtrl+S')
+      await wait(900)
+      const f30 = await js(`return {
+        path: window.__test.state.path,
+        dirty: T.dirty(),
+        open: [...document.querySelectorAll('#filesList .folder-item.open')].map((x) => x.dataset.path),
+        current: document.querySelector('#filesList .file-item.current')?.dataset.path || null,
+        name: document.getElementById('docName').textContent,
+      }`)
+      const f30file = path.join(subDir, '子目录新文章.md')
+      const f30disk = fs.existsSync(f30file) ? fs.readFileSync(f30file, 'utf8') : null
+      check('AC-F30', '篇目树里右键子文件夹 →「新建文章」：阅读模式下新建也回到编辑、光标在正文可直接输入；Ctrl+S 直接存进该子文件夹，篇目树自动展开并选中该篇',
+        f30read.mode === 'read' && !f30read.editable &&
+          f30menu.label === '新建文章' && f30menu.alive && !f30menu.error &&
+          f30mode.mode === 'edit' && f30mode.editable && f30mode.focused &&
+          vSame(f30.path, f30file) && !f30.dirty &&
+          f30.open.some((p) => vSame(p, subDir)) && vSame(f30.current, f30file) &&
+          !!f30disk && f30disk.includes('写在子文件夹里') && f30.name === '子目录新文章.md' &&
+          fake.box.length === boxBefore30,
+        { readBefore: f30read, afterNew: f30mode, menu: f30menu, after: f30, disk: !!f30disk, boxCalls: fake.box.length - boxBefore30 })
+
+      // AC-F31 篇目树右键「打开文件位置 / 打开文件夹位置」（2026-12-03 试用反馈）
+      const f31click = async (type, label) => {
+        const r = await js(`
+          const li = [...document.querySelectorAll('#filesList .${type}-item')].find((x) => ${type === 'file' ? `/旧文\\.md$/.test(x.title || '')` : `/子文件夹$/.test(x.dataset.path || '')`})
+          if (!li) return { error: '篇目树里没有目标条目' }
+          li.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 240, clientY: 260 }))
+          await T.sleep(200)
+          const btn = [...document.querySelectorAll('.files-menu button')].find((x) => x.textContent === ${JSON.stringify(label)})
+          if (!btn) return { error: '菜单里没有「${label}」' }
+          // 模拟真实鼠标：先 mousedown 再 click；菜单不能在 mousedown 时就把自己删掉
+          btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+          const alive = document.body.contains(btn)
+          if (alive) btn.click()
+          await T.sleep(300)
+          return { alive, menuGone: !document.querySelector('.files-menu') }
+        `)
+        return r
+      }
+      const f31file = await f31click('file', '打开文件位置')
+      const f31folder = await f31click('folder', '打开文件夹位置')
+      const f31filePath = path.join(subDir, '旧文.md')
+      check('AC-F31', '篇目树里右键文件 →「打开文件位置」在资源管理器中定位该文件；右键文件夹 →「打开文件夹位置」打开该文件夹；真实鼠标按下时菜单不消失',
+        !f31file.error && f31file.alive && f31file.menuGone && fake.shown.some((p) => vSame(p, f31filePath)) &&
+          !f31folder.error && f31folder.alive && f31folder.menuGone && fake.opened.some((p) => vSame(p, subDir)),
+        { file: f31file, folder: f31folder, shown: fake.shown.slice(-3), opened: fake.opened.slice(-3) })
+
+      // AC-N45 篇目列表的滚动位置（2026-12-03 试用反馈：打开文件夹后列表自己滚到最下面的那篇）
+      const scrollDir = path.join(outDir, 'v023 篇目滚动')
+      fs.rmSync(scrollDir, { recursive: true, force: true })
+      fs.mkdirSync(scrollDir, { recursive: true })
+      for (let i = 1; i <= 40; i++) fs.writeFileSync(path.join(scrollDir, `${String(i).padStart(2, '0')}-篇${i}.md`), `# 篇${i}\n\n正文`, 'utf8')
+      // 先打开最后那篇：列表应当跟到它（普通换篇仍然定位当前篇）
+      await js(`await window.__test.gotoFile(${JSON.stringify(path.join(scrollDir, '40-篇40.md'))}); await T.sleep(900); return true`)
+      const n45a = await js(`const s = document.querySelector('.sidebar'); return { scroll: Math.round(s.scrollTop), max: Math.round(s.scrollHeight - s.clientHeight), cur: document.querySelector('#filesList .file-item.current')?.title || null }`)
+      // 重新打开这个文件夹（会恢复上次那篇，仍在最下面）：列表应回到顶部
+      await js(`await window.__test.openFolder(${JSON.stringify(scrollDir)}); await T.sleep(1000); return true`)
+      const n45b = await js(`const s = document.querySelector('.sidebar'); return { scroll: Math.round(s.scrollTop), max: Math.round(s.scrollHeight - s.clientHeight), cur: document.querySelector('#filesList .file-item.current')?.title || null }`)
+      check('AC-N45', '打开文件夹后篇目列表停在顶部（上次读到的那篇在最下面也不跟过去）；普通换篇仍定位到当前篇',
+        n45a.max > 0 && n45a.scroll > 0 && n45a.cur === '40-篇40.md' && n45b.scroll === 0 && n45b.cur === '40-篇40.md',
+        { jump: n45a, open: n45b })
+
+      // AC-E18 列表退格：空列表项 / 第一项行首按 Backspace 退出列表变回正文（2026-12-03 试用反馈）
+      const e18 = await js(`
+        const ed = T.e()
+        const pressBackspace = () => {
+          const view = ed.view
+          const ev = new KeyboardEvent('keydown', { key: 'Backspace', code: 'Backspace', bubbles: true, cancelable: true })
+          Object.defineProperty(ev, 'keyCode', { get: () => 8 })
+          return view.someProp('handleKeyDown', (f) => f(view, ev))
+        }
+        ed.commands.setContent('1. 第一项\\n2. 第二项', false)
+        ed.commands.focus('end')
+        ed.commands.splitListItem('listItem')
+        const emptyItem = ed.state.doc.lastChild.lastChild.textContent === ''
+        const handledEmpty = pressBackspace()
+        const topAfterEmpty = [...ed.state.doc.children].map((n) => n.type.name)
+        ed.commands.setContent('1. 唯一的项', false)
+        let pos = null
+        ed.state.doc.descendants((n, p) => { if (pos === null && n.type.name === 'paragraph') { pos = p + 1; return false } return true })
+        ed.commands.setTextSelection(pos)
+        const handledFirst = pressBackspace()
+        const afterFirst = ed.storage.markdown.getMarkdown().trim()
+        return { emptyItem, handledEmpty, topAfterEmpty, handledFirst, afterFirst }
+      `)
+      check('AC-E18', '列表空项或第一项行首按 Backspace 退出列表变回正文，不再残留有序列表格式',
+        e18.emptyItem && e18.handledEmpty && e18.topAfterEmpty.join(',') === 'orderedList,paragraph' &&
+          e18.handledFirst && e18.afterFirst === '唯一的项', e18)
+
       // 清理：先解除对该临时文件夹的关注，再删除临时文件与临时文件夹（Windows 上偶发 ENOTEMPTY，重试几次）
       await js(`await window.__test.folderNav.setDir(null); await T.sleep(200); return true`)
-      for (let i = 0; i < 6; i++) {
-        try {
-          fs.rmSync(vDir, { recursive: true, force: true })
-          break
-        } catch {
-          await wait(300)
+      for (const d of [vDir, scrollDir]) {
+        for (let i = 0; i < 6; i++) {
+          try {
+            fs.rmSync(d, { recursive: true, force: true })
+            break
+          } catch {
+            await wait(300)
+          }
         }
-      }
-      if (fs.existsSync(vDir)) {
-        await wait(500)
-        try {
-          fs.rmSync(vDir, { recursive: true, force: true })
-        } catch {}
+        if (fs.existsSync(d)) {
+          await wait(500)
+          try {
+            fs.rmSync(d, { recursive: true, force: true })
+          } catch {}
+        }
       }
 
       // 恢复后面的测试要用的文档
@@ -2733,7 +2880,7 @@ app.on('browser-window-created', (_e, win) => {
       const doc = () => js(`return { name: document.getElementById('docName').textContent, dirty: T.dirty(), md: T.md(), path: window.__test.state.path }`)
       const edit = (t) => js(`T.e().chain().focus('end').insertContent(${JSON.stringify(t)}).run(); await T.sleep(400); return true`)
 
-      // AC-F08 新文档 Ctrl+S → 另存为对话框，默认名「未命名.md」
+      // AC-F08 新文档 Ctrl+S → 另存为对话框，默认名按 AC-F26 规则（写了一个标题就用它，否则「未命名.md」）
       // 只覆盖「没有打开文件夹」的情况；已打开文件夹时直接存进该文件夹（AC-F22），先解除文件夹
       await js(`await window.__test.folderNav.setDir(null); await T.sleep(200); return true`)
       fake.boxAnswer = 1 // 上一步留下的修改选择「不保存」
@@ -2745,8 +2892,8 @@ app.on('browser-window-created', (_e, win) => {
       await menuKey('CmdOrCtrl+S')
       await wait(600)
       let d = await doc()
-      check('AC-F08', '没有打开文件夹时新文档保存弹出另存为，默认「未命名.md」，保存后显示新文件名',
-        fake.save[0] === '未命名.md' && fs.existsSync(fake.saveAnswer) && d.name === '新文档.md' && !d.dirty,
+      check('AC-F08', '没有打开文件夹时新文档保存弹出另存为，默认用第一行文字「新文档内容.md」，保存后显示新文件名',
+        fake.save[0] === '新文档内容.md' && fs.existsSync(fake.saveAnswer) && d.name === '新文档.md' && !d.dirty,
         { calls: fake.save, name: d.name, dirty: d.dirty })
 
       // AC-F09 Ctrl+Shift+S 总是弹出；之后 Ctrl+S 写入新路径

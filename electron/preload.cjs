@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('api', {
   onFolderChanged: (cb) => ipcRenderer.on('folder-changed', (_e, dir) => cb(dir)),
   pickFolder: () => ipcRenderer.invoke('pick-folder'),
   statPath: (p) => ipcRenderer.invoke('stat-path', p),
+  revealPath: (p, isDir) => ipcRenderer.invoke('reveal-path', p, isDir),
   pickMarkdown: (title, defaultPath) => ipcRenderer.invoke('pick-markdown', title, defaultPath),
   resolveLink: (from, href) => ipcRenderer.invoke('resolve-link', from, href),
   focusIfOpen: (p) => ipcRenderer.invoke('focus-if-open', p),

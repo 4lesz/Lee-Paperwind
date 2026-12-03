@@ -23,6 +23,7 @@ const state = {
   dirty: false,
   mode: 'edit', // edit | source | read
   named: false, // 用户给还没保存的文档起过名字（保存时不再按正文标题命名）
+  newDir: null, // 未保存的新文档要存进的文件夹（在子文件夹里右键「新建文章」时指定）
   index: {}, // 翻页索引（属性区里的 prev / next，已解析成文件路径，§4.13b）
 }
 
@@ -265,7 +266,7 @@ function clearHistory() {
   editor.view.updateState(without.reconfigure({ plugins }))
 }
 
-function loadDoc({ path = null, name = '未命名.md', content = '' }, { hash = '', root = null } = {}) {
+function loadDoc({ path = null, name = '未命名.md', content = '' }, { hash = '', root = null, newDir = null, top = false } = {}) {
   find?.close({ refocus: false })
   hideDraftBanner()
   backDecisions.clear()
@@ -273,6 +274,7 @@ function loadDoc({ path = null, name = '未命名.md', content = '' }, { hash = 
   state.path = path
   state.name = name
   state.named = false
+  state.newDir = path ? null : newDir
   state.eol = /\r\n/.test(content) ? '\r\n' : '\n'
   setDocDir(dirOf(path))
   // 载入不进撤销记录：否则打开文件 / 换篇后连按 Ctrl+Z 会把整篇撤销成空白（AC-F19）
@@ -304,7 +306,8 @@ function loadDoc({ path = null, name = '未命名.md', content = '' }, { hash = 
     rememberFolder(path, state.mode, root)
     // 在当前篇目树内跳转时树的根不变；打开文件夹时以它为根（§4.11 v1.4）
     // 单独打开一篇（启动时、双击、拖入、「打开」）且它在打开过的文件夹里：以那个文件夹为根，其他文件夹的文章也能看到、能选为翻页目标（§4.11 v1.5）
-    if (root || (folderNav.nav.dir && isWithin(path, folderNav.nav.dir))) folderNav.setDir(root || dirOf(path), { root: !!root })
+    // 打开文件夹（top）时篇目列表从顶部看起，不跟着上次读到的那篇滚到最下面（2026-12-03 试用反馈）
+    if (root || (folderNav.nav.dir && isWithin(path, folderNav.nav.dir))) folderNav.setDir(root || dirOf(path), { root: !!root, scroll: root && top ? 'top' : null })
     else {
       folderNav.setDir(dirOf(path)) // 先显示所在文件夹，查到打开过的根后再换（不让篇目空着等）
       api.rootFor(path).then((r) => {
@@ -386,20 +389,13 @@ async function freePath(dir, name) {
   return p
 }
 
-// 新文档第一次保存时用正文第一个标题做文件名（PRD §3.1 v0.9）：
-// 跳过代码块里的 #，去掉格式符号和 Windows 文件名非法字符，没有标题时返回 null（仍用「未命名.md」）
+// 新文档第一次保存时取文件名（PRD §3.1 v0.10，2026-12-03 补第一行文字兜底）：
+// 先用正文第一个 Markdown 标题；没有标题就用第一行有字的文字（跳过代码块、图片、HTML 标记）
+// 去掉格式符号和 Windows 文件名非法字符；都没有时返回 null（仍用「未命名.md」）
 function titleFromMd(md) {
   const lines = splitFrontMatter(md).after.split('\n')
-  let fence = false
-  for (const line of lines) {
-    if (/^\s*(```|~~~)/.test(line)) {
-      fence = !fence
-      continue
-    }
-    if (fence) continue
-    const m = line.match(/^#{1,6}\s+(.+?)\s*#*\s*$/)
-    if (!m) continue
-    const name = m[1]
+  const clean = (s) =>
+    s
       .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
       .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
       .replace(/\*\*|__|~~|==|`|\*/g, '')
@@ -409,7 +405,30 @@ function titleFromMd(md) {
       .replace(/^[. ]+|[. ]+$/g, '')
       .slice(0, 60)
       .replace(/[. ]+$/, '')
+  const hasWord = (s) => /[\p{L}\p{N}]/u.test(s)
+  let fence = false
+  for (const line of lines) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      fence = !fence
+      continue
+    }
+    if (fence) continue
+    const m = line.match(/^#{1,6}\s+(.+?)\s*#*\s*$/)
+    if (!m) continue
+    const name = clean(m[1])
     if (name) return name + '.md'
+  }
+  // 没有 Markdown 标题：用第一行有字的文字（用户习惯把标题直接写成第一行）
+  fence = false
+  for (const line of lines) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      fence = !fence
+      continue
+    }
+    if (fence) continue
+    const text = line.replace(/^\s*(?:#{1,6}\s*|>\s*|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/, '')
+    const name = clean(text)
+    if (hasWord(name)) return name + '.md'
   }
   return null
 }
@@ -419,20 +438,23 @@ async function save(saveAs) {
   // 保存失败时主进程会弹出系统对话框说明原因，这里只需保持未保存状态
   // 新文档按正文第一个标题命名；用户手动改过名就以手动改的为准；另存为默认定位到当前篇目所在的文件夹
   const name = state.path ? state.name : state.named ? state.name : titleFromMd(content) || state.name
-  const folder = folderNav.nav.dir
+  const folder = state.newDir || folderNav.nav.dir
   const defaultName = !state.path && folder ? folder.replace(/[\\/]+$/, '') + '\\' + name : name
-  // 已经打开文件夹时，新文档直接存进这个文件夹，不弹保存框（PRD §3.1 v0.7）
+  // 已经打开文件夹时，新文档直接存进这个文件夹（子文件夹右键新建的存进该子文件夹），不弹保存框（PRD §3.1 v0.7）
   const direct = !state.path && !saveAs && folder ? await freePath(folder, name) : null
   const oldPath = state.path
   const oldRaw = state.savedMd == null ? null : splitFrontMatter(state.savedMd).raw
+  const createdIn = state.newDir
   const res = await api.saveFile({ path: state.path || direct, content, saveAs, defaultName })
   if (!res || res.error) return false
   {
     api.clearDraft(draftKey())
     state.path = res.path
     state.name = res.name
+    state.newDir = null
     setDocDir(dirOf(res.path))
-    folderNav.setDir(dirOf(res.path), { force: true }) // 另存到其他文件夹时篇目随之切换
+    await folderNav.setDir(dirOf(res.path), { force: true }) // 另存到其他文件夹时篇目随之切换
+    if (createdIn) folderNav.reveal(res.path) // 存进子文件夹后展开并选中新文章（AC-F30）
     state.savedMd = content
     state.dirty = false
     reportState()
@@ -507,9 +529,11 @@ async function openViaDialog() {
   if (doc) loadDoc(doc)
 }
 
-async function newDoc() {
+async function newDoc(dir = null) {
   if (!(await okToDiscard())) return
-  loadDoc({})
+  // 新建是开始写：当前在阅读 / 源码模式时回到编辑模式，否则新文档只读、直接打字没反应（2026-12-03 试用反馈）
+  applyMode('edit')
+  loadDoc({}, { newDir: dir })
 }
 
 // ---------------- 视图 ----------------
@@ -669,6 +693,7 @@ const folderNav = createFolderNav({
   onEditIndex: (side) => editIndex(side),
   onMissing: (x) => api.resolveLink(state.path, x.link), // 与文中链接相同的「找不到」提示（§4b）
   onNew: () => newDoc(), // 空文件夹里的「新建一篇」（§3.6 v0.7）
+  onNewInFolder: (dir) => newDoc(dir), // 子文件夹右键「新建文章」（§3.6）
   onRename: (p, v) => renamePath(p, v), // 篇目树右键重命名（§3.1 v0.10）
   onListed: async (nav) => {
     refreshIndex(true) // 篇目变化后，指定的目标是否存在可能随之变化
@@ -719,11 +744,11 @@ function turnDirection(from, p) {
 // 在篇目之间跳转（篇目、上一篇/下一篇、文中链接）：始终在当前窗口打开；模式保持（§6.1）
 // 翻页动效需要先截图（约 40ms）：期间「正在前往的那一篇」记在 pendingPath，
 // 连续快速按 Ctrl+] 时，下一次以它为起点，不会把几次按键合并成一次。
-async function gotoFile(p, { hash = '', mode = null, turn = true, root = null, dir: turnDir = null, effect = 'turn' } = {}) {
+async function gotoFile(p, { hash = '', mode = null, turn = true, root = null, dir: turnDir = null, effect = 'turn', top = false } = {}) {
   const from = state.pendingPath || state.path
   if (from && sameFile(p, from)) {
     if (hash && !state.pendingPath) scrollToHash(hash)
-    if (root) folderNav.setDir(root, { root: true })
+    if (root) folderNav.setDir(root, { root: true, scroll: top ? 'top' : null })
     return true
   }
   if (await api.focusIfOpen(p)) return false
@@ -736,7 +761,7 @@ async function gotoFile(p, { hash = '', mode = null, turn = true, root = null, d
     const show = () => {
       if (state.mode === 'source') applyMode('edit') // 源码模式只针对当前这一篇
       if (mode && mode !== state.mode) applyMode(mode)
-      loadDoc(doc, { hash, root })
+      loadDoc(doc, { hash, root, top })
     }
     if (!turn) {
       pageTurn.finish()
@@ -772,7 +797,7 @@ async function openFolder(dir) {
   // 空文件夹也能打开：篇目树里给「新建一篇」，方便马上开工（PRD §3.6 v0.7）
   if (!all.length) {
     api.memorySet('roots', res.dir, {})
-    await folderNav.setDir(res.dir, { root: true })
+    await folderNav.setDir(res.dir, { root: true, scroll: 'top' })
     setSideTab('files')
     toast('这个文件夹里还没有 Markdown 文件，点「新建一篇」开始写', 'info')
     return
@@ -782,7 +807,7 @@ async function openFolder(dir) {
   api.memorySet('roots', res.dir, {}) // 记住打开过的文件夹：以后单独打开其中一篇时仍以它为篇目树的根
   const last = mem && all.find((f) => sameFile(f.path, mem.file))
   const first = (res.files && res.files[0]) || all[0]
-  await gotoFile(last ? last.path : first.path, { mode: last ? mem.mode : null, turn: false, root: res.dir })
+  await gotoFile(last ? last.path : first.path, { mode: last ? mem.mode : null, turn: false, root: res.dir, top: true })
 }
 
 function gotoHeadingPos(pos, smooth = true) {
@@ -1251,4 +1276,4 @@ syncThemeIcon()
 document.body.dataset.mode = 'edit'
 loadDoc({})
 // 自测脚本使用的调试入口
-window.__test = { loadDoc, state, gotoFile, openFolder, folderNav, handleLink, pageTurn, linkBurst, jumpFx, editIndex, applyIndex, goSide, relLink, joinPath, save, find }
+window.__test = { loadDoc, newDoc, state, gotoFile, openFolder, folderNav, handleLink, pageTurn, linkBurst, jumpFx, editIndex, applyIndex, goSide, relLink, joinPath, save, find }

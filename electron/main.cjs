@@ -624,6 +624,20 @@ ipcMain.handle('stat-path', async (_e, p) => {
   }
 })
 
+// 篇目树右键「打开文件位置 / 打开文件夹位置」（2026-12-03 试用反馈）
+// 文件：在资源管理器里打开所在文件夹并选中它；文件夹：直接打开该文件夹
+ipcMain.handle('reveal-path', async (_e, p, isDir) => {
+  if (!p) return false
+  try {
+    const s = await fs.stat(p)
+    if (isDir || s.isDirectory()) await shell.openPath(p)
+    else shell.showItemInFolder(p)
+    return true
+  } catch {
+    return false
+  }
+})
+
 // 解析文中的本地链接：Markdown → 在程序内打开；其他文件 → 在资源管理器中显示（绝不运行）；不存在 → 提示
 ipcMain.handle('resolve-link', async (e, fromPath, href) => {
   const w = winOf(e)

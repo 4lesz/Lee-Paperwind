@@ -18,7 +18,7 @@ export const dirOfPath = (p) => (p ? p.replace(/[\\/][^\\/]*$/, '') : null)
 // p 是否在文件夹 root 之内（含 root 本身）
 export const isWithin = (p, root) => !!p && !!root && (norm(p) === norm(root) || norm(p).startsWith(norm(root) + '\\'))
 
-export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOpen, onOpenFolder, onListed, getIndex, isEditing, onTurn, onEditIndex, onMissing, onNew, onRename }) {
+export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOpen, onOpenFolder, onListed, getIndex, isEditing, onTurn, onEditIndex, onMissing, onNew, onNewInFolder, onRename }) {
   // dir：树的根；files：树里全部文章（按树的顺序）；tree：根下的条目
   const nav = { dir: null, name: '', files: [], tree: [], truncated: false }
   const expanded = new Set() // 手动展开的文件夹（本次运行期间保持）
@@ -26,7 +26,8 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
   let seq = 0
 
   // root：明确把 dir 作为新的根（打开文件夹）；否则 dir 在当前树内时保持原来的根
-  async function setDir(dir, { force = false, root = false } = {}) {
+  // scroll：'top' 打开文件夹时从顶部看起；不传则在同一棵树里换篇时定位当前篇、自动刷新时保持不动
+  async function setDir(dir, { force = false, root = false, scroll = null } = {}) {
     if (!dir) {
       nav.dir = null
       nav.files = []
@@ -38,16 +39,19 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
     }
     const target = !root && nav.dir && isWithin(dir, nav.dir) ? nav.dir : dir
     if (!force && nav.dir && sameFile(nav.dir, target)) {
+      scrollMode = scroll || 'current' // 在同一棵树里换了一篇：把它滚进视野
       render()
       return nav
     }
     const my = ++seq
     const res = await api.listFolder(target)
     if (my !== seq) return nav // 期间又切换了文件夹
-    if (!nav.dir || !sameFile(nav.dir, res.dir)) {
+    const changed = !nav.dir || !sameFile(nav.dir, res.dir)
+    if (changed) {
       expanded.clear()
       collapsed.clear()
-    }
+      scrollMode = scroll || 'current' // 打开文件夹时用 'top'：不跟着上次读到的那篇滚到列表最下面
+    } // 同一文件夹的自动刷新（文件增删）：保持用户当前滚动位置
     nav.dir = res.dir
     nav.name = res.name
     nav.tree = res.tree || []
@@ -107,6 +111,9 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
   }
 
   let lastCur = null
+  // 列表滚动策略：'keep' 保持用户当前位置；'current' 滚到当前篇；'top' 回到顶部。
+  // 打开文件夹时用 'top'：上次读到的那篇往往在列表靠下，跟着它滚会把列表直接甩到最下面（2026-12-03 试用反馈）
+  let scrollMode = 'keep'
   function render() {
     const cur = getCurrent()
     // 切换到新的一篇时，它所在路径上手动收起的文件夹重新展开，保证当前文章可见
@@ -118,6 +125,11 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
       listEl.innerHTML = `<li class="files-empty"><p>打开一个文件后，这里会列出同一文件夹里的文章</p><button class="btn" type="button" data-act="open-folder">打开文件夹…</button></li>`
       listEl.querySelector('[data-act=open-folder]').onclick = () => onOpenFolder()
       footEl.hidden = true
+    } else if (renaming && listEl.querySelector('.file-rename')) {
+      // 正在就地改名时，自动刷新（文件增删、保存后重画）不要重建列表：
+      // 否则用户正在输入的输入框会被换掉，名字白输（2026-12-03 自测中偶发）
+      renderPager()
+      return
     } else {
       const items = []
       const build = (list, depth) => {
@@ -134,6 +146,10 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
             li.setAttribute('aria-expanded', open ? 'true' : 'false')
             li.innerHTML = `<span class="folder-chev">${icons.chevron}</span>${label}`
             li.onclick = () => toggle(c.path, cur.path)
+            li.oncontextmenu = (e) => {
+              e.preventDefault()
+              openFolderMenu(e, c.path)
+            }
             items.push(li)
             if (open) build(c.children, depth + 1)
           } else {
@@ -161,38 +177,83 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
       footEl.title = nav.dir
     }
     if (renaming) mountRename()
-    listEl.querySelector('.current')?.scrollIntoView({ block: 'nearest' })
+    const mode = scrollMode
+    scrollMode = 'keep'
+    if (nav.dir) {
+      if (mode === 'top') (listEl.closest('.sidebar') || listEl).scrollTop = 0
+      else if (mode === 'current') listEl.querySelector('.current')?.scrollIntoView({ block: 'nearest' })
+    }
     renderPager()
   }
 
   // ---- 右键菜单 / 就地改名（PRD §3.1 v0.10）----
   let renaming = null // 正在就地改名的文件路径
+  let menuClose = null // 点击菜单外部时关闭菜单的监听
   function closeFileMenu() {
     document.querySelector('.files-menu')?.remove()
+    if (menuClose) {
+      document.removeEventListener('mousedown', menuClose)
+      menuClose = null
+    }
   }
-  function openFileMenu(e, p) {
+  // 弹出菜单。关闭监听必须忽略菜单内部的按下：
+  // 否则真实点击时 mousedown 就先把自己删掉，按钮的 click 永远不触发（表现为「点了没反应」）
+  function popupMenu(e, items) {
     closeFileMenu()
     const menu = document.createElement('div')
     menu.className = 'files-menu'
-    const b = document.createElement('button')
-    b.type = 'button'
-    b.textContent = '重命名'
-    b.onclick = () => {
-      closeFileMenu()
-      renaming = p
-      render()
+    for (const item of Array.isArray(items) ? items : [items]) {
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.textContent = item.label
+      b.onclick = () => {
+        closeFileMenu()
+        item.run()
+      }
+      menu.append(b)
     }
-    menu.append(b)
     document.body.append(menu)
     menu.style.left = Math.min(e.clientX, window.innerWidth - menu.offsetWidth - 8) + 'px'
     menu.style.top = Math.min(e.clientY, window.innerHeight - menu.offsetHeight - 8) + 'px'
-    setTimeout(() => document.addEventListener('mousedown', closeFileMenu, { once: true }), 0)
+    menuClose = (ev) => {
+      if (!menu.contains(ev.target)) closeFileMenu()
+    }
+    document.addEventListener('mousedown', menuClose)
+  }
+  function openFileMenu(e, p) {
+    popupMenu(e, [
+      {
+        label: '打开文件位置',
+        run: () => api.revealPath(p, false),
+      },
+      {
+        label: '重命名',
+        run: () => {
+          renaming = p
+          render()
+        },
+      },
+    ])
+  }
+  function openFolderMenu(e, dirPath) {
+    popupMenu(e, [
+      {
+        label: '新建文章',
+        run: () => onNewInFolder?.(dirPath),
+      },
+      {
+        label: '打开文件夹位置',
+        run: () => api.revealPath(dirPath, true),
+      },
+    ])
   }
   function mountRename() {
     const p = renaming
-    renaming = null
     const li = [...listEl.querySelectorAll('.file-item')].find((x) => sameFile(x.dataset.path, p))
-    if (!li) return
+    if (!li) {
+      renaming = null
+      return
+    }
     const input = document.createElement('input')
     input.className = 'file-rename'
     input.value = li.title.replace(/\.(md|markdown|mdown|mkd|txt)$/i, '')
@@ -204,6 +265,7 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
     const finish = async (commit) => {
       if (done) return
       done = true
+      renaming = null
       const v = input.value.trim()
       if (commit && v) await onRename?.(p, v)
       render()
@@ -286,9 +348,22 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
     })
   }
 
+  // 展开文件所在路径上的文件夹，让新存进子文件夹的文章立即可见（AC-F30）
+  function reveal(p) {
+    if (!nav.dir || !p || !isWithin(p, nav.dir)) return
+    let d = dirOfPath(p)
+    while (d && isWithin(d, nav.dir) && !sameFile(d, nav.dir)) {
+      expanded.add(norm(d))
+      collapsed.delete(norm(d))
+      d = dirOfPath(d)
+    }
+    scrollMode = 'current' // 新建 / 保存后把这一篇滚进视野
+    render()
+  }
+
   api.onFolderChanged(async (dir) => {
     if (nav.dir && sameFile(nav.dir, dir)) await setDir(dir, { force: true })
   })
 
-  return { nav, setDir, render, prev, next, target, siblingsOf, refresh: () => nav.dir && setDir(nav.dir, { force: true }) }
+  return { nav, setDir, render, reveal, prev, next, target, siblingsOf, refresh: () => nav.dir && setDir(nav.dir, { force: true }) }
 }
