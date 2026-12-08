@@ -1173,11 +1173,30 @@ app.on('browser-window-created', (_e, win) => {
         ed.commands.setTextSelection(pos)
         const handledFirst = pressBackspace()
         const afterFirst = ed.storage.markdown.getMarkdown().trim()
-        return { emptyItem, handledEmpty, topAfterEmpty, handledFirst, afterFirst }
+        // 退出列表后停在下面的空段落上，再按 Backspace：删掉空段落、光标回到列表最后一项末尾（v0.2.5）
+        ed.commands.setContent('段落一\\n\\n1. 第一项\\n2. \\n3. 第三项', false)
+        let epos = null
+        ed.state.doc.descendants((n, p) => { if (epos === null && n.type.name === 'listItem' && n.textContent === '') epos = p + 2 })
+        ed.commands.setTextSelection(epos)
+        const handledExit = pressBackspace()
+        const top1 = [...ed.state.doc.children].map((n) => n.type.name)
+        const handledAfter = pressBackspace()
+        const top2 = [...ed.state.doc.children].map((n) => n.type.name)
+        const items = [...ed.state.doc.lastChild.children].map((n) => n.textContent)
+        const sel = ed.state.selection
+        const atEnd = sel.empty && sel.$from.parentOffset === sel.$from.parent.content.size
+        const mdAfter = ed.storage.markdown.getMarkdown().trim()
+        return {
+          emptyItem, handledEmpty, topAfterEmpty, handledFirst, afterFirst,
+          handledExit, top1, handledAfter, top2, items, atEnd, mdAfter, selText: sel.$from.parent.textContent,
+        }
       `)
-      check('AC-E18', '列表空项或第一项行首按 Backspace 退出列表变回正文，不再残留有序列表格式',
+      check('AC-E18', '列表空项或第一项行首按 Backspace 退出列表变回正文；退出后停在空段落上再按 Backspace 能删掉空段落、光标回到列表最后一项末尾，不再按了没反应',
         e18.emptyItem && e18.handledEmpty && e18.topAfterEmpty.join(',') === 'orderedList,paragraph' &&
-          e18.handledFirst && e18.afterFirst === '唯一的项', e18)
+          e18.handledFirst && e18.afterFirst === '唯一的项' &&
+          e18.handledExit && e18.top1.join(',') === 'paragraph,orderedList,paragraph,orderedList' &&
+          e18.handledAfter && e18.top2.join(',') === 'paragraph,orderedList' &&
+          e18.items.join('|') === '第一项|第三项' && e18.atEnd && e18.selText === '第一项', e18)
 
       // 清理：先解除对该临时文件夹的关注，再删除临时文件与临时文件夹（Windows 上偶发 ENOTEMPTY，重试几次）
       await js(`await window.__test.folderNav.setDir(null); await T.sleep(200); return true`)
@@ -1400,6 +1419,80 @@ app.on('browser-window-created', (_e, win) => {
       const e15b = await js(`return { h3: !!document.querySelector('.prose h3'), a: !!document.querySelector('.prose a[href="https://x.com"]'), ol: !!document.querySelector('.prose ol li') }`)
       check('AC-E15', '粘贴 Markdown 自动转格式；粘贴网页内容保留标题、粗体、列表、链接',
         e15a.h2 && e15a.li === 2 && e15a.b && e15b.h3 && e15b.a && e15b.ol, { e15a, e15b })
+
+      // AC-E19 / E20 / E22 图片粘贴、拖入落盘到文档同目录 img/（v0.2.5）
+      const picDir = path.join(tmpDir, '图片粘贴')
+      fs.mkdirSync(picDir, { recursive: true })
+      const picDoc = path.join(picDir, '粘贴图片.md')
+      fs.writeFileSync(picDoc, '# 粘贴图片\n\n', 'utf8')
+      await loadFile(picDoc)
+      const PNGB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+      // 编辑器里图片的 src 是 localfile://file?path=…（反斜杠被编码），统一还原成相对路径再比较
+      const imgRel = (src) => {
+        try {
+          const p = new URL(src).searchParams.get('path') || ''
+          return p.replace(/\\/g, '/')
+        } catch {
+          return String(src || '').replace(/\\/g, '/')
+        }
+      }
+      const dndScript = (name, action) => `
+        const bin = atob(${JSON.stringify(PNGB64)})
+        const u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i)
+        const dt = new DataTransfer()
+        dt.items.add(new File([u8], ${JSON.stringify(name)}, { type: 'image/png' }))
+        T.e().commands.focus('end')
+        ${
+          action === 'drop'
+            ? `const r = document.querySelector('.prose').getBoundingClientRect()
+               window.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, clientX: r.left + 40, clientY: r.top + 40, bubbles: true, cancelable: true }))`
+            : `T.e().view.dom.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }))`
+        }
+        await T.sleep(1200)
+        const imgs = [...document.querySelectorAll('.prose img:not(.ProseMirror-separator)')]
+        return { src: imgs[imgs.length - 1]?.getAttribute('src') || '', srcs: imgs.map((i) => i.getAttribute('src') || ''), count: imgs.length, md: T.md() }`
+      const e19a = await js(dndScript('shot.png', 'paste'))
+      await menuKey('CmdOrCtrl+S')
+      await wait(600)
+      const e19md = fs.readFileSync(picDoc, 'utf8')
+      const e19files = fs.readdirSync(path.join(picDir, 'img'))
+      await loadFile(picDoc)
+      await wait(400)
+      const e19reopen = await js(`const im = document.querySelector('.prose img:not(.ProseMirror-separator)')
+        return { src: im?.getAttribute('src') || '', ok: !!im && im.complete && im.naturalWidth > 0, text: document.body.innerText.includes('data:image') }`)
+      check('AC-E19', '粘贴截图：图片落到文档同目录 img/，md 只写相对路径、不含 Base64；重新打开图片正常',
+        imgRel(e19a.src).endsWith('/img/shot.png') && !/data:image/.test(e19a.md) && e19md.includes('![](img/shot.png)') && !/data:image/.test(e19md) &&
+          e19files.includes('shot.png') && imgRel(e19reopen.src).endsWith('/img/shot.png') && e19reopen.ok && !e19reopen.text,
+        { ...e19a, md: e19md, files: e19files, reopen: e19reopen })
+
+      const e20 = await js(dndScript('dragged.png', 'drop'))
+      const e20files = fs.readdirSync(path.join(picDir, 'img'))
+      check('AC-E20', '拖入图片文件：复制到文档同目录 img/，正文写相对路径',
+        e20.srcs.some((s) => imgRel(s).endsWith('/img/dragged.png')) && e20.md.includes('![](img/dragged.png)') && e20files.includes('dragged.png'), { ...e20, files: e20files })
+
+      const e22 = await js(dndScript('shot.png', 'paste'))
+      const e22files = fs.readdirSync(path.join(picDir, 'img'))
+      check('AC-E22', '连续粘贴同名图片：自动加序号，不覆盖已有图片',
+        imgRel(e22.src).endsWith('/img/shot-2.png') && e22.md.includes('![](img/shot-2.png)') && e22files.includes('shot.png') && e22files.includes('shot-2.png'), { ...e22, files: e22files })
+
+      // AC-E21 未保存的新文档：先按 Ctrl+S 规则保存，再落盘；取消保存则本次不贴图
+      const newPicDir = path.join(tmpDir, '图片粘贴新文档')
+      fs.mkdirSync(newPicDir, { recursive: true })
+      const newPicDoc = path.join(newPicDir, '新文档.md')
+      fake.saveAnswer = newPicDoc
+      await js(`window.__test.loadDoc({ path: null, name: '未命名.md', content: '# 新图\\n' }); window.__test.folderNav.setDir(null); await T.sleep(300); return true`)
+      const e21a = await js(dndScript('new.png', 'paste'))
+      await wait(400)
+      const e21saved = fs.existsSync(newPicDoc) && fs.existsSync(path.join(newPicDir, 'img', 'new.png'))
+      const e21md = fs.existsSync(newPicDoc) ? fs.readFileSync(newPicDoc, 'utf8') : ''
+      await js(`window.__test.loadDoc({ path: null, name: '未命名.md', content: '' }); window.__test.folderNav.setDir(null); await T.sleep(300); return true`)
+      fake.saveAnswer = null
+      fake.save.length = 0
+      const e21b = await js(dndScript('cancel.png', 'paste'))
+      check('AC-E21', '未保存的新文档粘贴图片：先保存文档再落盘；取消保存则本次粘贴不发生',
+        imgRel(e21a.src).endsWith('/img/new.png') && e21a.md.includes('![](img/new.png)') && e21saved &&
+          fake.save.length === 1 && e21b.count === 0 && !/img\//.test(e21b.md),
+        { ...e21a, saved: e21saved, md: e21md, saveDialogs: fake.save.length, cancel: e21b })
 
       // AC-E16 清除格式（右键菜单命令）
       const e16 = await js(`
@@ -2875,6 +2968,236 @@ app.on('browser-window-created', (_e, win) => {
       check('AC-F19', '打开文件后连按 Ctrl+Z 内容不变、不变成空白；在 A 篇改字后换到 B 篇，连按 Ctrl+Z，B 篇不变、不出现未保存',
         f19.load.same && !f19.load.dirty && f19.switch.same && !f19.switch.dirty && !f19.switch.hasA, f19)
       await js(`window.__test.loadDoc({}); return true`)
+
+      // =================== v0.3：导出 PDF / 导出 HTML / 新建下一篇（§8k） ===================
+      const v3Dir = path.join(tmpDir, 'v03')
+      const v3ExDir = path.join(v3Dir, '示例')
+      const v3FlowDir = path.join(v3Dir, '流程')
+      const v3Ser = path.join(v3Dir, '连载')
+      const v3No = path.join(v3Dir, '无编号')
+      for (const d of [v3ExDir, v3FlowDir, v3Ser, v3No]) fs.mkdirSync(d, { recursive: true })
+      fs.copyFileSync(path.join(__dirname, '..', 'samples', '示例.md'), path.join(v3ExDir, '示例.md'))
+      fs.cpSync(path.join(__dirname, '..', 'samples', 'img'), path.join(v3ExDir, 'img'), { recursive: true })
+      fs.copyFileSync(path.join(__dirname, '..', 'samples', '笔记', '流程与换行.md'), path.join(v3FlowDir, '流程与换行.md'))
+      fs.copyFileSync(path.join(__dirname, '..', 'samples', '连载', '02-第二章.md'), path.join(v3Ser, '02-第二章.md'))
+      fs.writeFileSync(path.join(v3No, '附录.md'), '# 附录\n\n内容\n', 'utf8')
+
+      // AC-E24 导出 HTML：单文件、内嵌样式与图片、不带编辑器痕迹
+      await toMode('edit')
+      await loadFile(path.join(v3ExDir, '示例.md'))
+      for (let i = 0; i < 30; i++) {
+        const ready = await js(`const im = document.querySelector('.prose img:not(.ProseMirror-separator)'); return !!im && im.complete && im.naturalWidth > 0`)
+        if (ready) break
+        await wait(100)
+      }
+      const e24 = await js(`
+        const html = await window.__test.buildExportHtml({
+          source: document.getElementById('editor'),
+          title: '示例',
+          resolveImage: (s) => window.api.imageDataUrl(s),
+        })
+        const doc = new DOMParser().parseFromString(html, 'text/html')
+        const attrs = [...doc.body.querySelectorAll('*')].flatMap(el => [...el.attributes].map(a => a.name))
+        const imgs = [...doc.querySelectorAll('img')].map(i => i.getAttribute('src') || '')
+        return {
+          doctype: /^<!doctype html>/i.test(html.trim()), styles: doc.querySelectorAll('style').length,
+          title: doc.querySelector('title')?.textContent, h1: doc.querySelector('h1')?.textContent,
+          table: doc.querySelectorAll('table').length, pre: doc.querySelectorAll('pre').length,
+          hl: doc.querySelectorAll('pre .hljs-keyword, pre .hljs-string, pre .hljs-built_in').length,
+          dataAttrs: attrs.filter(n => n.startsWith('data-')), editable: attrs.includes('contenteditable'),
+          spell: attrs.includes('spellcheck'), pm: /ProseMirror|data-pm-/.test(html),
+          imgAll: imgs.length, imgData: imgs.filter(s => s.startsWith('data:image/')).length,
+          localfile: /localfile:/.test(html), tasks: doc.querySelectorAll('ul.task-list').length,
+          checked: doc.querySelectorAll('li.checked').length,
+          ui: !!doc.querySelector('.titlebar, #toolbar, .toolbar, #sidebar, .pager-card'),
+        }`)
+      const expHtml = path.join(v3ExDir, '示例导出.html')
+      fs.rmSync(expHtml, { force: true })
+      fake.save = []
+      fake.saveAnswer = expHtml
+      win.webContents.send('menu', 'exportHtml')
+      for (let i = 0; i < 40 && !fs.existsSync(expHtml); i++) await wait(100)
+      const htmlFile = fs.existsSync(expHtml) ? fs.readFileSync(expHtml, 'utf8') : ''
+      check('AC-E24', '导出 HTML：单文件内嵌样式与图片（data URL），不含编辑器和格式栏痕迹',
+        e24.doctype && e24.styles >= 1 && e24.title === '示例' && /示例/.test(e24.h1 || '') && e24.table >= 1 && e24.pre >= 1 && e24.hl > 0 &&
+          e24.dataAttrs.length === 0 && !e24.editable && !e24.spell && !e24.pm && e24.imgAll > 0 && e24.imgData === e24.imgAll &&
+          !e24.localfile && e24.tasks >= 1 && e24.checked >= 1 && !e24.ui &&
+          /^<!doctype html>/i.test(htmlFile.trim()) && htmlFile.includes('data:image/') && !htmlFile.includes('localfile:') &&
+          !htmlFile.includes('contenteditable') && path.basename(fake.save[0]) === '示例.html',
+        { e24, file: { bytes: htmlFile.length, tmp: fs.readdirSync(v3ExDir).filter((n) => n.endsWith('.tmp')) } })
+
+      // AC-E23 导出 PDF：A4 单文件，包含标题/表格/代码/图片；流程图文档也能正常打印
+      const pdfPath = path.join(v3ExDir, '示例导出.pdf')
+      fs.rmSync(pdfPath, { force: true })
+      fake.save = []
+      fake.saveAnswer = pdfPath
+      const boxBeforePdf = fake.box.length
+      win.webContents.send('menu', 'exportPdf')
+      for (let i = 0; i < 100; i++) {
+        if (fs.existsSync(pdfPath) && fs.statSync(pdfPath).size > 0) break
+        await wait(200)
+      }
+      const pdfBuf = fs.existsSync(pdfPath) ? fs.readFileSync(pdfPath) : Buffer.alloc(0)
+      const pdfHead = pdfBuf.slice(0, 5).toString()
+      const e23 = { bytes: pdfBuf.length, head: pdfHead, def: fake.save[0], errors: fake.box.slice(boxBeforePdf) }
+      // 含流程图的文档：先把流程图渲染成静态 SVG，再打印成 PDF
+      await loadFile(path.join(v3FlowDir, '流程与换行.md'))
+      await wait(1600)
+      const flow = await js(`
+        const html = await window.__test.buildExportHtml({
+          source: document.getElementById('editor'),
+          title: '流程与换行',
+          resolveImage: (s) => window.api.imageDataUrl(s),
+        })
+        const doc = new DOMParser().parseFromString(html, 'text/html')
+        return {
+          figures: doc.querySelectorAll('.mermaid-figure').length, svg: doc.querySelectorAll('.mermaid-figure svg').length,
+          view: doc.querySelectorAll('.mermaid-view').length, src: doc.querySelectorAll('pre.mermaid-src').length,
+          text: (doc.querySelector('.mermaid-figure')?.textContent || '').trim().length > 0,
+        }`)
+      const flowPdf = path.join(v3FlowDir, '流程导出.pdf')
+      fs.rmSync(flowPdf, { force: true })
+      fake.saveAnswer = flowPdf
+      win.webContents.send('menu', 'exportPdf')
+      for (let i = 0; i < 100; i++) {
+        if (fs.existsSync(flowPdf) && fs.statSync(flowPdf).size > 0) break
+        await wait(200)
+      }
+      const flowBuf = fs.existsSync(flowPdf) ? fs.readFileSync(flowPdf) : Buffer.alloc(0)
+      check('AC-E23', '导出 PDF：生成 A4 单文件（%PDF 头、大于 5KB），含标题/表格/代码/图片，流程图以静态 SVG 输出',
+        pdfHead === '%PDF-' && pdfBuf.length > 5120 && path.basename(e23.def) === '示例.pdf' && e23.errors.length === 0 &&
+          flow.figures >= 1 && flow.svg === flow.figures && flow.view === 0 && flow.src === 0 && flow.text &&
+          flowBuf.slice(0, 5).toString() === '%PDF-' && flowBuf.length > 5120,
+        { ...e23, flow, flowBytes: flowBuf.length })
+
+      // AC-E25 导出含未保存修改：导出的是当前内容，原文件不被改写；未命名文件默认名正确
+      const editFile = path.join(v3Dir, '导出修改.md')
+      fs.writeFileSync(editFile, '# 导出测试\n\n原始内容\n', 'utf8')
+      await loadFile(editFile)
+      const beforeStat = fs.statSync(editFile)
+      await js(`T.e().chain().focus('end').insertContent('未保存的导出内容').run(); await T.sleep(400); return true`)
+      const dirtyNow = await js(`return T.dirty()`)
+      const editHtml = path.join(v3Dir, '修改导出.html')
+      fs.rmSync(editHtml, { force: true })
+      fake.save = []
+      fake.saveAnswer = editHtml
+      win.webContents.send('menu', 'exportHtml')
+      for (let i = 0; i < 40 && !fs.existsSync(editHtml); i++) await wait(100)
+      const editHtmlText = fs.existsSync(editHtml) ? fs.readFileSync(editHtml, 'utf8') : ''
+      const editPdf = path.join(v3Dir, '修改导出.pdf')
+      fs.rmSync(editPdf, { force: true })
+      fake.saveAnswer = editPdf
+      win.webContents.send('menu', 'exportPdf')
+      for (let i = 0; i < 100; i++) {
+        if (fs.existsSync(editPdf) && fs.statSync(editPdf).size > 0) break
+        await wait(200)
+      }
+      const afterStat = fs.statSync(editFile)
+      const e25 = {
+        dirty: dirtyNow, html: editHtmlText.includes('未保存的导出内容'),
+        pdf: fs.existsSync(editPdf) && fs.readFileSync(editPdf).slice(0, 5).toString() === '%PDF-',
+        mdSame: beforeStat.size === afterStat.size && beforeStat.mtimeMs === afterStat.mtimeMs,
+        stillDirty: await js(`return T.dirty()`),
+      }
+      // 未命名的文档：默认文件名为「未命名.html」
+      await js(`window.__test.loadDoc({ name: '未命名.md', content: ${JSON.stringify('# 草稿标题\n\n内容')} }); await T.sleep(300); return true`)
+      const noNameHtml = path.join(v3Dir, '未命名导出.html')
+      fs.rmSync(noNameHtml, { force: true })
+      fake.save = []
+      fake.saveAnswer = noNameHtml
+      win.webContents.send('menu', 'exportHtml')
+      for (let i = 0; i < 40 && !fs.existsSync(noNameHtml); i++) await wait(100)
+      const noNameText = fs.existsSync(noNameHtml) ? fs.readFileSync(noNameHtml, 'utf8') : ''
+      check('AC-E25', '导出含未保存修改时导出当前内容，原文件字数和修改时间不变，文档仍为未保存；未命名默认「未命名.html」',
+        e25.dirty && e25.html && e25.pdf && e25.mdSame && e25.stillDirty &&
+          path.basename(fake.save[0]) === '未命名.html' && noNameText.includes('草稿标题'),
+        { ...e25, noNameTitle: path.basename(fake.save[0]), noNameBytes: noNameText.length })
+      fake.saveAnswer = null
+      fake.boxAnswer = 2
+      await js(`await window.__test.folderNav.setDir(null); await T.sleep(200); window.__test.loadDoc({}); await T.sleep(200); return true`)
+
+      // AC-F32 新建下一篇：最后一篇的翻页卡片、「⋯」菜单、03.md 预填与首次保存命名
+      await toMode('edit')
+      await js(`await window.__test.openFolder(${JSON.stringify(v3Ser)}); await T.sleep(600); await window.__test.gotoFile(${JSON.stringify(path.join(v3Ser, '02-第二章.md'))}); await T.sleep(700); return true`)
+      const more = await js(`
+        T.click('.titlebar [data-cmd=more]'); await T.sleep(250)
+        const pop = document.querySelector('.popover.more')
+        const items = pop ? [...pop.querySelectorAll('.pop-item')].map(b => b.querySelector('.pop-label')?.textContent || '') : []
+        const keys = pop ? [...pop.querySelectorAll('.pop-key')].map(k => k.textContent) : []
+        const sep = pop ? pop.querySelectorAll('.pop-sep').length : 0
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await T.sleep(150)
+        return { open: !!pop, items, keys, sep, closed: !document.querySelector('.popover.more') }`)
+      const f32a = await js(`const b = document.querySelector('.pager-card.new-next'); return { card: !!b, text: b?.textContent || '', path: window.__test.state.path }`)
+      await js(`T.click('.pager-card.new-next'); await T.sleep(600); return true`)
+      const f32b = await js(`return {
+        name: document.getElementById('docName').textContent, path: window.__test.state.path,
+        next: window.__test.state.nextPrefix, dir: window.__test.folderNav.nav.dir,
+        mode: window.__test.state.mode, focused: window.__editor.isFocused,
+        empty: window.__editor.getText().trim() === '' }`)
+      await js(`T.e().commands.setContent(${JSON.stringify('# 第三章\n\n正文')}, false); await T.sleep(400); return true`)
+      await menuKey('CmdOrCtrl+S')
+      await wait(1400)
+      const f32c = await js(`return {
+        name: document.getElementById('docName').textContent, path: window.__test.state.path,
+        current: document.querySelector('.file-item.current .file-title')?.textContent || '',
+        next: window.__test.state.nextPrefix }`)
+      const saved32 = path.join(v3Ser, '03-第三章.md')
+      check('AC-F32', '新建下一篇：⋯ 菜单与快捷键、最后一篇翻页卡片；预填 03.md，首次保存为 03-第三章.md 并在篇目树选中',
+        more.open && more.closed && more.items[0] === '新建下一篇' && more.sep >= 1 && more.items.includes('导出 PDF…') && more.items.includes('导出 HTML…') &&
+          more.keys.includes('Ctrl+Alt+N') && f32a.card && f32a.text.includes('新建下一篇') &&
+          f32b.name === '03.md' && f32b.path === null && f32b.next?.prefix === '03' && f32b.next?.sep === '-' &&
+          f32b.dir === v3Ser && f32b.mode === 'edit' && f32b.focused && f32b.empty &&
+          fs.existsSync(saved32) && !fs.existsSync(path.join(v3Ser, '03.md')) &&
+          f32c.name === '03-第三章.md' && f32c.current === '第三章' && f32c.next === null &&
+          fs.readFileSync(saved32, 'utf8').includes('第三章'),
+        { more, f32a, f32b, f32c })
+
+      // AC-F33 边界：无编号、未保存确认、文件夹内未命名新篇、编号进位
+      await js(`await window.__test.openFolder(${JSON.stringify(v3No)}); await T.sleep(600); await window.__test.gotoFile(${JSON.stringify(path.join(v3No, '附录.md'))}); await T.sleep(700); return true`)
+      await menuKey('CmdOrCtrl+Alt+N')
+      await wait(500)
+      const f33a = await js(`return {
+        name: document.getElementById('docName').textContent, path: window.__test.state.path,
+        next: window.__test.state.nextPrefix, dir: window.__test.folderNav.nav.dir }`)
+      await js(`T.e().commands.setContent(${JSON.stringify('# 第三章\n\n内容')}, false); await T.sleep(400); return true`)
+      await menuKey('CmdOrCtrl+S')
+      await wait(1200)
+      const f33b = await js(`return { name: document.getElementById('docName').textContent, path: window.__test.state.path }`)
+      const noNumFiles = fs.readdirSync(v3No)
+      // 有未保存修改时点「新建下一篇」：取消则留在原篇且修改还在
+      await js(`T.e().chain().focus('end').insertContent('改动').run(); await T.sleep(300); return true`)
+      fake.boxAnswer = 2
+      const boxBeforeF33 = fake.box.length
+      const pathBeforeF33 = await js(`return window.__test.state.path`)
+      await menuKey('CmdOrCtrl+Alt+N')
+      await wait(500)
+      const f33c = await js(`return { box: 0, path: window.__test.state.path, dirty: T.dirty(), hasEdit: T.md().includes('改动') }`)
+      f33c.box = fake.box.length - boxBeforeF33
+      // 选择「不保存」后继续新建，且新篇落在当前文件夹
+      fake.boxAnswer = 1
+      await menuKey('CmdOrCtrl+Alt+N')
+      await wait(600)
+      const f33d = await js(`return {
+        name: document.getElementById('docName').textContent, path: window.__test.state.path,
+        next: window.__test.state.nextPrefix, dir: window.__test.folderNav.nav.dir,
+        newDir: window.__test.state.newDir, empty: window.__editor.getText().trim() === '' }`)
+      await menuKey('CmdOrCtrl+S')
+      await wait(1200)
+      const unnamedSaved = fs.existsSync(path.join(v3No, '未命名.md'))
+      const f33e = await js(`return {
+        a: window.__test.nextPrefixOf('009-x.md'), b: window.__test.nextPrefixOf('02-第二章.md'),
+        c: window.__test.nextPrefixOf('05、戊.md'), d: window.__test.nextPrefixOf('附录.md'),
+        name: window.__test.prefixedName({ prefix: '010', sep: '-' }, '# 十\\n') }`)
+      check('AC-F33', '边界：无开头数字按普通新建；有未保存修改先确认（取消留在原篇）；文件夹内未命名新篇落回该文件夹；编号位数不变并进位',
+        f33a.name === '未命名.md' && f33a.path === null && f33a.next === null && f33a.dir === v3No &&
+          f33b.name === '第三章.md' && noNumFiles.includes('第三章.md') && !noNumFiles.some((n) => /^0\d/.test(n)) &&
+          f33c.box === 1 && f33c.path === pathBeforeF33 && f33c.dirty && f33c.hasEdit &&
+          f33d.name === '未命名.md' && f33d.path === null && f33d.next === null && f33d.dir === v3No && f33d.newDir === v3No && f33d.empty && unnamedSaved &&
+          f33e.a?.prefix === '010' && f33e.a?.sep === '-' && f33e.b?.prefix === '03' && f33e.b?.sep === '-' &&
+          f33e.c?.prefix === '06' && f33e.c?.sep === '、' && f33e.d === null && f33e.name === '010-十.md',
+        { f33a, f33b, f33c, f33d, f33e, noNumFiles, unnamedSaved })
+      fake.boxAnswer = 2
+      await js(`await window.__test.folderNav.setDir(null); await T.sleep(200); window.__test.loadDoc({}); await T.sleep(200); return true`)
 
       // =================== 第三部分：保存与确认流程（模拟对话框） ===================
       const doc = () => js(`return { name: document.getElementById('docName').textContent, dirty: T.dirty(), md: T.md(), path: window.__test.state.path }`)

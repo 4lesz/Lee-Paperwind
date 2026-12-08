@@ -15,9 +15,10 @@ export function closePopover() {
 }
 
 /**
- * items: [{ label, html?, checked?, danger?, run }] 或 { separator: true }
+ * items: [{ label, html?, checked?, icon?, key?, danger?, run }] 或 { separator: true }
+ * align: 'right' 时右边缘与按钮对齐（标题栏「⋯」菜单）
  */
-export function openPopover(anchor, items, { onClose, className = '' } = {}) {
+export function openPopover(anchor, items, { onClose, className = '', align = 'center' } = {}) {
   const same = openPop && openPop.anchor === anchor
   closePopover()
   if (same) return
@@ -33,7 +34,10 @@ export function openPopover(anchor, items, { onClose, className = '' } = {}) {
     b.type = 'button'
     b.className = 'pop-item' + (it.danger ? ' danger' : '') + (it.checked ? ' checked' : '')
     b.setAttribute('role', 'menuitem')
-    b.innerHTML = `<span class="pop-check">${it.checked ? icons.check : ''}</span><span class="pop-label">${it.html || escapeHtml(it.label)}</span>`
+    const left = it.checked ? icons.check : it.icon ? icons[it.icon] || '' : ''
+    b.innerHTML = `<span class="pop-check">${left}</span><span class="pop-label">${it.html || escapeHtml(it.label)}</span>${
+      it.key ? `<span class="pop-key">${escapeHtml(it.key)}</span>` : ''
+    }`
     b.addEventListener('mousedown', (e) => e.preventDefault())
     b.addEventListener('click', () => {
       closePopover()
@@ -44,7 +48,10 @@ export function openPopover(anchor, items, { onClose, className = '' } = {}) {
   document.body.appendChild(el)
   const r = anchor.getBoundingClientRect()
   const w = el.offsetWidth
-  const left = Math.min(Math.max(8, r.left + r.width / 2 - w / 2), window.innerWidth - w - 8)
+  const left =
+    align === 'right'
+      ? Math.min(Math.max(8, r.right - w), window.innerWidth - w - 8)
+      : Math.min(Math.max(8, r.left + r.width / 2 - w / 2), window.innerWidth - w - 8)
   el.style.left = left + 'px'
   el.style.top = r.bottom + 6 + 'px'
   const maxH = window.innerHeight - r.bottom - 18
@@ -58,9 +65,22 @@ document.addEventListener('mousedown', (e) => {
   if (openPop && !openPop.el.contains(e.target) && !openPop.anchor.contains(e.target)) closePopover()
 })
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && openPop) {
+  if (!openPop) return
+  if (e.key === 'Escape') {
     e.stopPropagation()
     closePopover()
+    return
+  }
+  // ↑ / ↓ 在菜单项之间移动焦点（标题栏「⋯」菜单等，设计规范 §4.16）
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    const items = [...openPop.el.querySelectorAll('.pop-item')]
+    if (!items.length) return
+    e.preventDefault()
+    e.stopPropagation()
+    const i = items.indexOf(document.activeElement)
+    const n =
+      e.key === 'ArrowDown' ? (i + 1) % items.length : i <= 0 ? items.length - 1 : i - 1
+    items[n].focus()
   }
 }, true)
 // 窗口失去焦点时收起（同苹果菜单）；自测脚本可通过 __keepPopoverOnBlur 关闭此行为

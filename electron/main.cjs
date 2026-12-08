@@ -2,7 +2,7 @@ const { app, BrowserWindow, Menu, dialog, ipcMain, shell, protocol, net, nativeT
 const path = require('node:path')
 const fs = require('node:fs/promises')
 const fsSync = require('node:fs')
-const { pathToFileURL } = require('node:url')
+const { pathToFileURL, fileURLToPath } = require('node:url')
 
 const DEV_URL = process.env.VITE_DEV_SERVER_URL
 const MD_EXT = /\.(md|markdown|mdown|mkd|txt)$/i
@@ -235,9 +235,13 @@ function buildMenu() {
         { type: 'separator' },
         { label: '上一篇', accelerator: 'CmdOrCtrl+[', click: (_m, w) => send('prevDoc', w) },
         { label: '下一篇', accelerator: 'CmdOrCtrl+]', click: (_m, w) => send('nextDoc', w) },
+        { label: '新建下一篇', accelerator: 'CmdOrCtrl+Alt+N', click: (_m, w) => send('newNext', w) },
         { type: 'separator' },
         { label: '保存', accelerator: 'CmdOrCtrl+S', click: (_m, w) => send('save', w) },
         { label: '另存为…', accelerator: 'CmdOrCtrl+Shift+S', click: (_m, w) => send('saveAs', w) },
+        { type: 'separator' },
+        { label: '导出 PDF…', click: (_m, w) => send('exportPdf', w) },
+        { label: '导出 HTML…', click: (_m, w) => send('exportHtml', w) },
         { type: 'separator' },
         { label: '关闭窗口', accelerator: 'CmdOrCtrl+W', role: 'close' },
       ],
@@ -301,6 +305,37 @@ function friendlyError(e) {
 }
 async function showError(win, message, e) {
   await dialog.showMessageBox(win, { type: 'error', buttons: ['好'], noLink: true, title: 'Paperwind', message, detail: friendlyError(e) })
+}
+
+// ---------- 导出（PRD §3.1 v0.13）：HTML 直接写文件，PDF 用隐藏窗口打印同一份 HTML ----------
+const IMAGE_MIME = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+  avif: 'image/avif',
+}
+const mimeForImage = (p) => IMAGE_MIME[path.extname(p).slice(1).toLowerCase()] || 'application/octet-stream'
+
+// 先写临时文件再改名：导出失败时不会留下半截文件
+async function writeFileAtomic(target, data) {
+  const tmp = `${target}.${crypto.randomUUID()}.tmp`
+  try {
+    await fs.writeFile(tmp, data)
+    await fs.rename(tmp, target)
+  } catch (err) {
+    await fs.rm(tmp, { force: true }).catch(() => {})
+    throw err
+  }
+}
+
+function exportDefaultPath(dir, base, ext) {
+  const name = `${base || '未命名'}${ext}`
+  return dir ? path.join(dir, name) : name
 }
 
 // ---------- 草稿：写入磁盘，程序被强制结束也不丢 ----------
@@ -452,6 +487,79 @@ ipcMain.handle('save-file', async (e, { path: filePath, content, saveAs, default
   return { path: target, name: path.basename(target) }
 })
 
+// 正文里的图片转成 data URL：导出 HTML 时内嵌，导出的文件换台电脑也能看
+ipcMain.handle('image-data-url', async (_e, src) => {
+  if (typeof src !== 'string' || !src) return null
+  if (/^data:image\//i.test(src) || /^https?:\/\//i.test(src)) return src
+  let filePath = src
+  try {
+    if (/^localfile:/i.test(src)) filePath = new URL(src).searchParams.get('path')
+    else if (/^file:/i.test(src)) filePath = fileURLToPath(src)
+  } catch {
+    return null
+  }
+  if (!filePath) return null
+  try {
+    const st = await fs.stat(filePath)
+    if (!st.isFile()) return null
+    const buf = await fs.readFile(filePath)
+    return `data:${mimeForImage(filePath)};base64,${buf.toString('base64')}`
+  } catch {
+    return null
+  }
+})
+
+ipcMain.handle('export-html', async (e, { html, dir, base } = {}) => {
+  const { canceled, filePath } = await dialog.showSaveDialog(winOf(e), {
+    title: '导出 HTML',
+    defaultPath: exportDefaultPath(dir, base, '.html'),
+    filters: [{ name: 'HTML', extensions: ['html'] }],
+  })
+  if (canceled || !filePath) return { canceled: true }
+  try {
+    await writeFileAtomic(filePath, String(html || ''))
+  } catch (err) {
+    await showError(winOf(e), `无法导出“${path.basename(filePath)}”`, err)
+    return { error: true }
+  }
+  return { path: filePath }
+})
+
+ipcMain.handle('export-pdf', async (e, { html, dir, base } = {}) => {
+  const { canceled, filePath } = await dialog.showSaveDialog(winOf(e), {
+    title: '导出 PDF',
+    defaultPath: exportDefaultPath(dir, base, '.pdf'),
+    filters: [{ name: 'PDF', extensions: ['pdf'] }],
+  })
+  if (canceled || !filePath) return { canceled: true }
+  const tmp = path.join(app.getPath('temp'), `paperwind-export-${crypto.randomUUID()}.html`)
+  let win = null
+  try {
+    await fs.writeFile(tmp, String(html || ''), 'utf8')
+    // 隐藏窗口只用来排版和打印：不执行脚本，图片已经内嵌成 data URL
+    win = new BrowserWindow({
+      show: false,
+      width: 900,
+      height: 1200,
+      webPreferences: { javascript: false, sandbox: true, contextIsolation: true, nodeIntegration: false },
+    })
+    await Promise.race([
+      win.loadFile(tmp),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('加载导出内容超时')), 15000)),
+    ])
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    const data = await win.webContents.printToPDF({ printBackground: true, preferCSSPageSize: true, pageSize: 'A4' })
+    await writeFileAtomic(filePath, data)
+  } catch (err) {
+    await showError(winOf(e), `无法导出“${path.basename(filePath)}”`, err)
+    return { error: true }
+  } finally {
+    if (win && !win.isDestroyed()) win.destroy()
+    fs.rm(tmp, { force: true }).catch(() => {})
+  }
+  return { path: filePath }
+})
+
 ipcMain.handle('rename-file', async (e, { path: oldPath, name }) => {
   if (!oldPath) return { error: true }
   const base = path.basename(String(name || '')).replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim()
@@ -477,6 +585,42 @@ ipcMain.handle('pick-image', async (e) => {
     filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'] }],
   })
   return canceled ? null : filePaths[0]
+})
+
+// 粘贴 / 拖入的图片落盘到文档同目录的 img/（v0.2.5，PRD §3.2）
+// 正文只写相对路径，绝不把 Base64 写进 Markdown（带换行的 Base64 会让图片链接失效）
+const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'])
+const IMAGE_MIME_EXT = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+  'image/bmp': 'bmp',
+}
+ipcMain.handle('save-image', async (e, { dir, name, mime, data, fromPath }) => {
+  if (!dir) return { error: 'nodir' }
+  const ext = IMAGE_MIME_EXT[mime] || (fromPath ? path.extname(fromPath).slice(1).toLowerCase() : '') || 'png'
+  if (!IMAGE_EXT.has(ext)) return { error: 'type' }
+  const base =
+    path
+      .basename(String(name || 'image'), path.extname(String(name || '')))
+      .replace(/[\\/:*?"<>|]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || 'image'
+  try {
+    const imgDir = path.join(dir, 'img')
+    await fs.mkdir(imgDir, { recursive: true })
+    let target = path.join(imgDir, `${base}.${ext}`)
+    for (let i = 2; fsSync.existsSync(target); i++) target = path.join(imgDir, `${base}-${i}.${ext}`)
+    if (data) await fs.writeFile(target, Buffer.from(data))
+    else if (fromPath) await fs.copyFile(fromPath, target)
+    else return { error: 'nodata' }
+    return { rel: 'img/' + path.basename(target) }
+  } catch (err) {
+    await showError(winOf(e), '无法保存图片', err)
+    return { error: true }
+  }
 })
 
 ipcMain.handle('confirm-discard', async (e) => askSave(winOf(e)))

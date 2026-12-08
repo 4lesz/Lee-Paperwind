@@ -710,6 +710,34 @@ body[data-mode='read'] .findbar {
 .pv-p { font-size: 15px; }
 .pv-mono { font-family: var(--font-mono); font-size: 14px; }
 
+/* 标题栏「⋯」更多菜单（设计规范 §4.16） */
+.popover.more {
+  width: 200px;
+  min-width: 200px;
+  padding: 4px;
+}
+.popover.more .pop-check {
+  color: var(--text-secondary);
+}
+.popover.more .pop-label {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pop-check svg {
+  width: 16px;
+  height: 16px;
+}
+.pop-key {
+  margin-left: auto;
+  padding-left: 12px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+}
+
 /* 悬停提示 */
 .tooltip {
   position: fixed;
@@ -1975,6 +2003,11 @@ body[data-mode='source'] .scroll-tail {
 .pager-card.ghost .pager-title {
   font-weight: 400;
   color: var(--text-tertiary);
+}
+/* 编辑模式下最后一篇：翻页卡片变成「＋ 新建下一篇」（§4.13 v1.10） */
+.pager-card.ghost.new-next .pager-title {
+  color: var(--accent);
+  font-weight: 500;
 }
 .pager-card.missing .pager-title {
   font-weight: 400;

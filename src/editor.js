@@ -14,7 +14,7 @@ import TableHeader from '@tiptap/extension-table-header'
 import Image from '@tiptap/extension-image'
 import BubbleMenu from '@tiptap/extension-bubble-menu'
 import CodeBlock from '@tiptap/extension-code-block'
-import { Plugin, PluginKey } from '@tiptap/pm/state'
+import { Plugin, PluginKey, Selection } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { createLowlight, common } from 'lowlight'
 import { Markdown } from 'tiptap-markdown'
@@ -190,6 +190,8 @@ const ExtraShortcuts = Extension.create({
 // 列表退格：符合常规 Markdown 编辑习惯（AC-E18）
 // - 空列表项上按 Backspace：退出列表变回正文（嵌套列表先退回上一级）
 // - 列表第一项行首按 Backspace：同样退回正文；其他项与上一项合并交给默认行为
+// - 退出列表后留在下面的空段落上再按 Backspace：删掉空段落，光标回到列表最后一项末尾
+const LIST_TYPES = new Set(['bulletList', 'orderedList', 'taskList'])
 const ListBackspace = Extension.create({
   name: 'listBackspace',
   addKeyboardShortcuts() {
@@ -206,6 +208,22 @@ const ListBackspace = Extension.create({
           const first = $from.index(d - 1) === 0
           if (!first && node.textContent.length > 0) return false
           return this.editor.commands.liftListItem(node.type.name)
+        }
+        // 空段落开头、上方紧挨着列表：默认的合并做不了（列表和段落不能直接 join），按了没反应。
+        // 改为删掉这个空段落，光标回到上方列表最后一项的末尾，接着按就能继续往前删。
+        if ($from.depth === 1 && $from.parentOffset === 0 && $from.parent.content.size === 0) {
+          const index = $from.index(0)
+          if (index === 0) return false
+          const prev = $from.node(0).child(index - 1)
+          if (!LIST_TYPES.has(prev.type.name)) return false
+          const cut = $from.before(1)
+          const tr = this.editor.state.tr.delete(cut, $from.after(1))
+          // 上面和下面都是同一种列表（中间的空段落是从列表里退出来的）：顺势合回一个列表
+          const next = tr.doc.nodeAt(cut)
+          if (next && next.type === prev.type) tr.join(cut)
+          tr.setSelection(Selection.near(tr.doc.resolve(cut - 1), -1))
+          this.editor.view.dispatch(tr)
+          return true
         }
         return false
       },

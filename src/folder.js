@@ -18,7 +18,7 @@ export const dirOfPath = (p) => (p ? p.replace(/[\\/][^\\/]*$/, '') : null)
 // p 是否在文件夹 root 之内（含 root 本身）
 export const isWithin = (p, root) => !!p && !!root && (norm(p) === norm(root) || norm(p).startsWith(norm(root) + '\\'))
 
-export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOpen, onOpenFolder, onListed, getIndex, isEditing, onTurn, onEditIndex, onMissing, onNew, onNewInFolder, onRename }) {
+export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOpen, onOpenFolder, onListed, getIndex, isEditing, onTurn, onEditIndex, onMissing, onNew, onNewInFolder, onNewNext, onRename }) {
   // dir：树的根；files：树里全部文章（按树的顺序）；tree：根下的条目
   const nav = { dir: null, name: '', files: [], tree: [], truncated: false }
   const expanded = new Set() // 手动展开的文件夹（本次运行期间保持）
@@ -303,7 +303,7 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
     const shown = (x) => x && x.kind !== 'hidden'
     const anyCustom = t.prev?.custom || t.next?.custom
     // 有可翻的一侧就显示；编辑模式下打开了文件夹（或已有指定）时也显示，方便直接指定（§4.13b）
-    const show = !!cur.path && (shown(t.prev) || shown(t.next) || (editing && (nav.files.length >= 2 || anyCustom)))
+    const show = !!cur.path && (shown(t.prev) || shown(t.next) || (editing && (nav.dir || nav.files.length >= 2 || anyCustom)))
     if (!show) {
       pagerEl.replaceChildren()
       pagerEl.hidden = true
@@ -325,6 +325,12 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
           <span class="pager-title">${escapeHtml(title)}</span></button>${edit}</div>`
       }
       if (!editing) return '<span class="pager-gap"></span>'
+      // 编辑模式下最后一篇：右侧卡片直接新建下一篇（§4.13 v1.10）
+      if (side === 'next' && !x && nav.dir) {
+        return `<div class="pager-slot" data-side="next"><button type="button" class="pager-card ghost new-next" data-side="next">
+          <span class="pager-label">${word.next}</span>
+          <span class="pager-title">＋ 新建下一篇</span></button></div>`
+      }
       // 空着的一侧：占位卡片，点击指定
       return `<div class="pager-slot" data-side="${side}"><button type="button" class="pager-card ghost" data-side="${side}">
         <span class="pager-label">${label}</span>
@@ -335,6 +341,7 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
       const side = b.dataset.side
       b.onclick = () => {
         const x = target(side)
+        if (b.classList.contains('new-next')) return onNewNext?.()
         if (b.classList.contains('ghost')) return onEditIndex?.(side)
         if (x?.kind === 'missing') return onMissing?.(x)
         if (x?.kind === 'file') onTurn ? onTurn(side, x) : onOpen(x.path)

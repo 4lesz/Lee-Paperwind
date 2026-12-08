@@ -2,8 +2,9 @@ import './style.css'
 import { icons } from './icons.js'
 import { createEditor, setDocDir, CODE_LANGUAGES } from './editor.js'
 import { buildToolbar } from './toolbar.js'
-import { toast, askFields, askChoice, pickItem, createSegmented, setTipResolver } from './ui.js'
+import { toast, askFields, askChoice, pickItem, createSegmented, setTipResolver, openPopover } from './ui.js'
 import { createFolderNav, sameFile, isWithin, splitName } from './folder.js'
+import { buildExportHtml } from './export.js'
 import { parseIndex, setIndexInRaw, setIndexInText, splitFrontMatter, FM_META } from './front-matter.js'
 import { findHeading, scrollToPos, capturePosition, restorePosition } from './position.js'
 import { Selection } from '@tiptap/pm/state'
@@ -24,6 +25,7 @@ const state = {
   mode: 'edit', // edit | source | read
   named: false, // 用户给还没保存的文档起过名字（保存时不再按正文标题命名）
   newDir: null, // 未保存的新文档要存进的文件夹（在子文件夹里右键「新建文章」时指定）
+  nextPrefix: null, // 「新建下一篇」预填的编号 { prefix, sep }，首次保存时拼到标题前（§3.6 v0.13）
   index: {}, // 翻页索引（属性区里的 prev / next，已解析成文件路径，§4.13b）
 }
 
@@ -119,6 +121,123 @@ const editor = createEditor({
   onLinkClick: (href) => handleLink(href),
 })
 window.__editor = editor // 方便调试
+
+// ---------------- 图片落盘（v0.2.5，PRD §3.2） ----------------
+// 粘贴 / 拖入的图片存到文档同目录的 img/，正文只写相对路径；Base64 不写进 Markdown
+// （剪贴板 Base64 常带换行，写进 ![]() 会让图片链接失效，重开时整段变成乱码）
+const IMG_FILE = /\.(png|jpe?g|gif|webp|svg|bmp)$/i
+const isImageFile = (f) => /^image\//i.test(f.type || '') || IMG_FILE.test(f.name || '')
+
+function selectionRange() {
+  const sel = editor.state.selection
+  return sel.node ? sel.to : { from: sel.from, to: sel.to }
+}
+
+// 新文档还没有路径：先按 Ctrl+S 的规则保存，取消保存就不贴图
+async function imageDir() {
+  if (state.path) return dirOf(state.path)
+  if (!(await save())) {
+    toast('先保存文档，图片才有地方放', 'info')
+    return null
+  }
+  return dirOf(state.path)
+}
+
+async function saveImageItems(dir, items) {
+  const rels = []
+  let failed = 0
+  for (const it of items) {
+    const res = await api.saveImage({ dir, name: it.name, mime: it.mime, data: it.data, fromPath: it.fromPath })
+    if (res && res.rel) rels.push(res.rel)
+    else failed++
+  }
+  if (failed) toast('有图片没能保存')
+  return rels
+}
+
+async function fileItem(file) {
+  let p = ''
+  try {
+    p = api.getPathForFile(file) || ''
+  } catch {}
+  if (p) return { name: file.name, fromPath: p }
+  return { name: file.name || 'image', mime: file.type, data: new Uint8Array(await file.arrayBuffer()) }
+}
+
+async function dataUrlItem(src) {
+  const m = /^data:([^;,]+)(;base64)?,([\s\S]*)$/i.exec(src)
+  if (!m) return null
+  if (m[2]) {
+    const bin = atob(m[3].replace(/\s+/g, ''))
+    const data = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i)
+    return { name: 'image', mime: m[1], data }
+  }
+  return { name: 'image', mime: m[1], data: new TextEncoder().encode(decodeURIComponent(m[3])) }
+}
+
+function insertImages(rels, at) {
+  if (!rels.length) return
+  editor
+    .chain()
+    .focus()
+    .insertContentAt(at, rels.map((src) => ({ type: 'image', attrs: { src, alt: '' } })))
+    .run()
+}
+
+async function insertImageFiles(files, at) {
+  const dir = await imageDir()
+  if (!dir) return
+  const rels = []
+  for (const f of files) rels.push(...(await saveImageItems(dir, [await fileItem(f)])))
+  insertImages(rels, at)
+}
+
+// 剪贴板里的图片：截图（files）和 HTML 里的 data: / file: 图片都要落盘；网络图片保持原地址
+async function onPaste(e) {
+  if (state.mode !== 'edit' || !editor.isEditable) return
+  const cd = e.clipboardData
+  if (!cd) return
+  const html = cd.getData('text/html') || ''
+  const files = [
+    ...new Set([
+      ...(cd.files || []),
+      ...Array.from(cd.items || {})
+        .filter((i) => i.kind === 'file')
+        .map((i) => i.getAsFile())
+        .filter(Boolean),
+    ]),
+  ].filter(isImageFile)
+  const imgs = /<img\b/i.test(html) ? [...new DOMParser().parseFromString(html, 'text/html').querySelectorAll('img[src]')] : []
+  const local = imgs.filter((img) => /^(data:image\/|file:\/\/)/i.test(img.getAttribute('src') || ''))
+  if (imgs.length && !local.length) return // 网络图片：保持原地址，交给编辑器默认粘贴
+  if (!local.length && !files.length) return
+  e.preventDefault()
+  e.stopPropagation()
+  const at = selectionRange()
+  const dir = await imageDir()
+  if (!dir) return
+  if (!local.length) return insertImageFiles(files, at)
+  for (const img of local) {
+    const src = img.getAttribute('src')
+    const path0 = decodeURIComponent(src.replace(/^file:\/\/\/?/i, '')).replace(/\//g, '\\')
+    const item = /^data:/i.test(src) ? await dataUrlItem(src) : { name: path0.split(/[\\/]/).pop(), fromPath: path0 }
+    const rels = item ? await saveImageItems(dir, [item]) : []
+    if (rels.length) img.setAttribute('src', rels[0])
+    else img.remove()
+  }
+  const body = imgs[0]?.ownerDocument.body
+  if (body && body.innerHTML.trim()) editor.chain().focus().insertContentAt(at, body.innerHTML).run()
+}
+
+// 只拦截正文里的粘贴；查找条、弹窗输入框照常
+window.addEventListener(
+  'paste',
+  (e) => {
+    if (editor.view.dom.contains(e.target)) onPaste(e)
+  },
+  true
+)
 
 toolbar = buildToolbar({
   toolbarEl: $('toolbar'),
@@ -266,7 +385,7 @@ function clearHistory() {
   editor.view.updateState(without.reconfigure({ plugins }))
 }
 
-function loadDoc({ path = null, name = '未命名.md', content = '' }, { hash = '', root = null, newDir = null, top = false } = {}) {
+function loadDoc({ path = null, name = '未命名.md', content = '' }, { hash = '', root = null, newDir = null, top = false, nextPrefix = null } = {}) {
   find?.close({ refocus: false })
   hideDraftBanner()
   backDecisions.clear()
@@ -275,6 +394,7 @@ function loadDoc({ path = null, name = '未命名.md', content = '' }, { hash = 
   state.name = name
   state.named = false
   state.newDir = path ? null : newDir
+  state.nextPrefix = path ? null : nextPrefix
   state.eol = /\r\n/.test(content) ? '\r\n' : '\n'
   setDocDir(dirOf(path))
   // 载入不进撤销记录：否则打开文件 / 换篇后连按 Ctrl+Z 会把整篇撤销成空白（AC-F19）
@@ -437,7 +557,7 @@ async function save(saveAs) {
   const content = currentMarkdown()
   // 保存失败时主进程会弹出系统对话框说明原因，这里只需保持未保存状态
   // 新文档按正文第一个标题命名；用户手动改过名就以手动改的为准；另存为默认定位到当前篇目所在的文件夹
-  const name = state.path ? state.name : state.named ? state.name : titleFromMd(content) || state.name
+  const name = state.path ? state.name : state.named ? state.name : state.nextPrefix ? prefixedName(state.nextPrefix, content) : titleFromMd(content) || state.name
   const folder = state.newDir || folderNav.nav.dir
   const defaultName = !state.path && folder ? folder.replace(/[\\/]+$/, '') + '\\' + name : name
   // 已经打开文件夹时，新文档直接存进这个文件夹（子文件夹右键新建的存进该子文件夹），不弹保存框（PRD §3.1 v0.7）
@@ -452,6 +572,7 @@ async function save(saveAs) {
     state.path = res.path
     state.name = res.name
     state.newDir = null
+    state.nextPrefix = null
     setDocDir(dirOf(res.path))
     await folderNav.setDir(dirOf(res.path), { force: true }) // 另存到其他文件夹时篇目随之切换
     if (createdIn) folderNav.reveal(res.path) // 存进子文件夹后展开并选中新文章（AC-F30）
@@ -467,6 +588,23 @@ async function save(saveAs) {
 
 // 改名（PRD §3.1 v0.10）：未保存的新文档只改待保存的名字；已保存的文档连磁盘文件名一起改
 const MD_NAME = /\.(md|markdown|mdown|mkd|txt)$/i
+
+// 「新建下一篇」的编号（PRD §3.6 v0.13）：取当前文件名开头的数字并加一，位数不变；
+// 原文件名用 - / _ / 空格等分隔的，新名字沿用同一个分隔符；开头没有数字就不接编号。
+function nextPrefixOf(name) {
+  const base = String(name || '').replace(MD_NAME, '')
+  const m = base.match(/^(\d+)/)
+  if (!m) return null
+  const digits = m[1]
+  const prefix = String(Number(digits) + 1).padStart(digits.length, '0')
+  const raw = base.slice(digits.length).match(/^[.\-_、]+|^\s+/)?.[0] || '-'
+  const sep = /^\s+$/.test(raw) ? ' ' : raw
+  return { prefix, sep }
+}
+// 首次保存时把编号拼到正文标题前：02-第二章.md → 03-第三章.md；没有标题就是 03-未命名.md
+function prefixedName(p, md) {
+  return `${p.prefix}${p.sep}${titleFromMd(md) || '未命名.md'}`
+}
 function cleanName(raw) {
   return String(raw || '')
     .replace(/[\\/:*?"<>|：]/g, ' ')
@@ -534,6 +672,47 @@ async function newDoc(dir = null) {
   // 新建是开始写：当前在阅读 / 源码模式时回到编辑模式，否则新文档只读、直接打字没反应（2026-12-03 试用反馈）
   applyMode('edit')
   loadDoc({}, { newDir: dir })
+}
+
+// 新建下一篇（PRD §3.6 v0.13）：同一文件夹、接着当前文件名开头的编号预填（02-第二章 → 03.md）
+async function newNextDoc() {
+  if (!(await okToDiscard())) return
+  applyMode('edit')
+  const next = nextPrefixOf(state.name)
+  const dir = state.path ? dirOf(state.path) : state.newDir || folderNav.nav.dir || null
+  loadDoc({ name: next ? `${next.prefix}.md` : '未命名.md' }, { newDir: dir, nextPrefix: next })
+}
+
+// 导出当前正文（PRD §3.1 v0.13）：HTML 由页面生成自包含文件，PDF 交给主进程用同一份 HTML 打印
+async function exportDoc(kind) {
+  // 源码模式下先把源码框里的文本放回正文，导出用户正在编辑的内容
+  if (state.mode === 'source') applyMode('edit')
+  const base = (state.name || '未命名.md').replace(MD_NAME, '') || '未命名'
+  let html
+  try {
+    html = await buildExportHtml({ source: $('editor'), title: base, resolveImage: (src) => api.imageDataUrl(src) })
+  } catch {
+    toast('导出失败')
+    return
+  }
+  const opts = { html, dir: dirOf(state.path), base }
+  const res = kind === 'pdf' ? await api.exportPdf(opts) : await api.exportHtml(opts)
+  if (!res || res.canceled || res.error) return
+  toast(kind === 'pdf' ? '已导出 PDF' : '已导出 HTML')
+}
+
+// 标题栏「⋯」更多菜单（设计规范 §4.16）
+function openMoreMenu() {
+  openPopover(
+    btn('more'),
+    [
+      { label: '新建下一篇', icon: 'new', key: 'Ctrl+Alt+N', run: () => runCommand('newNext') },
+      { separator: true },
+      { label: '导出 PDF…', icon: 'download', run: () => runCommand('exportPdf') },
+      { label: '导出 HTML…', icon: 'download', run: () => runCommand('exportHtml') },
+    ],
+    { className: 'more', align: 'right' }
+  )
 }
 
 // ---------------- 视图 ----------------
@@ -694,6 +873,7 @@ const folderNav = createFolderNav({
   onMissing: (x) => api.resolveLink(state.path, x.link), // 与文中链接相同的「找不到」提示（§4b）
   onNew: () => newDoc(), // 空文件夹里的「新建一篇」（§3.6 v0.7）
   onNewInFolder: (dir) => newDoc(dir), // 子文件夹右键「新建文章」（§3.6）
+  onNewNext: () => newNextDoc(), // 最后一篇的「＋ 新建下一篇」（§4.13 v1.10）
   onRename: (p, v) => renamePath(p, v), // 篇目树右键重命名（§3.1 v0.10）
   onListed: async (nav) => {
     refreshIndex(true) // 篇目变化后，指定的目标是否存在可能随之变化
@@ -1167,6 +1347,14 @@ async function runCommand(cmd) {
       return goSide('prev')
     case 'nextDoc':
       return goSide('next')
+    case 'newNext':
+      return newNextDoc()
+    case 'exportPdf':
+      return exportDoc('pdf')
+    case 'exportHtml':
+      return exportDoc('html')
+    case 'more':
+      return openMoreMenu()
     case 'theme':
       return toggleTheme()
     case 'settings':
@@ -1246,6 +1434,14 @@ window.addEventListener(
     dragDepth = 0
     document.body.classList.remove('dragging')
     const files = [...e.dataTransfer.files]
+    // 拖入图片：落盘到文档同目录 img/，插到放下的位置（v0.2.5，PRD §3.2）
+    const imgs = files.filter((f) => IMG_FILE.test(f.name))
+    if (imgs.length && imgs.length === files.length) {
+      if (state.mode !== 'edit') return toast('切回编辑模式才能插入图片', 'info')
+      const pos = editor.view.posAtCoords({ left: e.clientX, top: e.clientY })?.pos
+      insertImageFiles(imgs, pos ?? selectionRange())
+      return
+    }
     // 拖入文件夹：列出篇目并打开（上次读到的那一篇或第一篇）
     for (const f of files) {
       const p = api.getPathForFile(f)
@@ -1276,4 +1472,4 @@ syncThemeIcon()
 document.body.dataset.mode = 'edit'
 loadDoc({})
 // 自测脚本使用的调试入口
-window.__test = { loadDoc, newDoc, state, gotoFile, openFolder, folderNav, handleLink, pageTurn, linkBurst, jumpFx, editIndex, applyIndex, goSide, relLink, joinPath, save, find }
+window.__test = { loadDoc, newDoc, newNextDoc, nextPrefixOf, prefixedName, buildExportHtml, state, gotoFile, openFolder, folderNav, handleLink, pageTurn, linkBurst, jumpFx, editIndex, applyIndex, goSide, relLink, joinPath, save, find }
