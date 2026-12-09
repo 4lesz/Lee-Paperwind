@@ -999,7 +999,7 @@ const linkBurst = createLinkBurst({
 })
 // 设置里可选的新动效（§6.6c）：卷纸翻书、墨迹晕散、风吹纸页、轻盈淡入
 const jumpFx = createJumpFx({ api, paperEl, sheetEl: document.querySelector('.sheet'), contentEl: $('editor'), getExcludes: fxExcludes })
-const settings = createSettings({ api })
+const settings = createSettings()
 
 // 翻页方向：按篇目顺序，往后翻为 1、往前翻为 -1；不在同一篇目列表中时为 0（不播放）
 function turnDirection(from, p) {
@@ -1477,12 +1477,6 @@ api.onOpenDoc(async (doc) => {
   if (state.path === doc.path) return
   if (!(await okToDiscard())) return
   loadDoc(doc)
-})
-// Agent 通过 MCP 改完磁盘上的这一篇：主进程已确认没有未保存修改，直接从磁盘重新载入
-api.onAgentReload((doc) => {
-  if (!doc || !state.path || !sameFile(state.path, doc.path)) return
-  loadDoc(doc)
-  toast('Agent 已更新这一篇')
 })
 
 // Ctrl+K 链接

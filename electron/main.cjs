@@ -3,7 +3,6 @@ const path = require('node:path')
 const fs = require('node:fs/promises')
 const fsSync = require('node:fs')
 const { pathToFileURL, fileURLToPath } = require('node:url')
-const { createAgentServer } = require('./agent-server.cjs')
 
 const DEV_URL = process.env.VITE_DEV_SERVER_URL
 const MD_EXT = /\.(md|markdown|mdown|mkd|txt)$/i
@@ -23,47 +22,6 @@ const overlayColors = (dark) => ({
 })
 // 窗口关闭时，已经确认过可以关闭
 const allowClose = new Set()
-
-// Agent 接入（PRD §3.10）：MCP 服务在窗口就绪后创建，这里先占位，供 IPC 与启动流程使用
-let agent = null
-const agentBridgePath = path.join(__dirname, '..', 'scripts', 'agent-bridge.cjs')
-
-// 审计日志：userData/agent/audit-YYYYMMDD.jsonl，一行一次工具调用（正文只记长度，避免日志膨胀）
-function agentAudit(entry) {
-  try {
-    const dir = path.join(app.getPath('userData'), 'agent')
-    fsSync.mkdirSync(dir, { recursive: true })
-    const day = new Date().toISOString().slice(0, 10).replace(/-/g, '')
-    const args = {}
-    for (const [k, v] of Object.entries(entry.args || {})) {
-      args[k] = typeof v === 'string' && v.length > 200 ? `${v.slice(0, 200)}…(${v.length}字)` : v
-    }
-    const line = JSON.stringify({ t: new Date().toISOString(), pid: process.pid, tool: entry.tool, args, ok: !!entry.ok, error: entry.error })
-    fsSync.appendFileSync(path.join(dir, `audit-${day}.jsonl`), line + '\n', 'utf8')
-  } catch {}
-}
-
-// 白名单来源一：在 Paperwind 里打开过的文件夹（阅读记录里的 roots）
-function agentOpenedRoots() {
-  const roots = memLoad().roots || {}
-  return Object.keys(roots).filter((r) => {
-    try {
-      return fsSync.statSync(r).isDirectory()
-    } catch {
-      return false
-    }
-  })
-}
-
-// 白名单来源二：设置里手动添加的固定笔记库（agent.json 的 roots）
-function agentManualRoots() {
-  try {
-    const raw = JSON.parse(fsSync.readFileSync(path.join(app.getPath('userData'), 'agent.json'), 'utf8'))
-    return Array.isArray(raw.roots) ? raw.roots : []
-  } catch {
-    return []
-  }
-}
 
 // 改名为 Paperwind（2026-11-06）：数据目录从 %APPDATA%\markdown-app 换成 %APPDATA%\Paperwind。
 // 第一次以新名字启动时，把草稿、阅读记录和界面偏好搬过来，旧目录原样保留不删。
@@ -1067,32 +1025,6 @@ ipcMain.on('memory-set', (_e, kind, p, value) => {
   memSaveSoon()
 })
 
-// ---------- Agent 接入（PRD §3.10） ----------
-async function agentStatusPayload(st) {
-  const effective = agent ? await agent.effectiveRoots() : []
-  return {
-    ...st,
-    running: !!(st && st.running),
-    allowWrite: !!(st && st.allowWrite),
-    roots: effective.map((r) => ({ path: r.real, name: r.name, manual: r.manual })),
-    bridgePath: agentBridgePath,
-  }
-}
-ipcMain.handle('agent-status', async () => agentStatusPayload(agent ? agent.status() : null))
-ipcMain.handle('agent-set', async (_e, patch = {}) => {
-  if (!agent) return agentStatusPayload(null)
-  const next = {}
-  if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled
-  if (typeof patch.allowWrite === 'boolean') next.allowWrite = patch.allowWrite
-  if (Array.isArray(patch.roots)) next.roots = patch.roots
-  const st = await agent.updateConfig(next)
-  return agentStatusPayload(st)
-})
-ipcMain.handle('agent-pick-root', async (e) => {
-  const { canceled, filePaths } = await dialog.showOpenDialog(winOf(e), { title: '选择允许 agent 访问的文件夹', properties: ['openDirectory'] })
-  return canceled ? null : filePaths[0]
-})
-
 ipcMain.on('open-external', (_e, url) => {
   if (/^https?:|^mailto:/.test(url)) shell.openExternal(url)
 })
@@ -1132,30 +1064,6 @@ if (!app.requestSingleInstanceLock()) {
       for (const w of BrowserWindow.getAllWindows()) w.setTitleBarOverlay?.(colors)
     })
     createWindow(findFileArg(process.argv))
-    // Agent 接入：按上次保存的设置恢复（默认关闭，不监听任何端口）
-    agent = createAgentServer({
-      configFile: path.join(app.getPath('userData'), 'agent.json'),
-      getRoots: agentOpenedRoots,
-      listOpenDocs: () =>
-        [...winState.values()].filter((st) => st.path).map((st) => ({ path: st.path, dirty: !!st.dirty })),
-      openNote: async (p) => {
-        await openPath(p)
-        return true
-      },
-      // agent 写盘后让打开着这篇的窗口从磁盘重新载入（此时主进程已确认窗口没有未保存修改）
-      reloadDoc: async (p) => {
-        for (const w of BrowserWindow.getAllWindows()) {
-          const st = winState.get(w.id)
-          if (st && st.path && sameFile(st.path, p) && !w.isDestroyed()) {
-            w.webContents.send('agent-reload', await readDoc(p))
-          }
-        }
-      },
-      writeFileAtomic,
-      audit: agentAudit,
-      appVersion: app.getVersion(),
-    })
-    agent.restore().catch(() => {})
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()
     })
