@@ -1862,6 +1862,130 @@ body[data-side='outline'] #outlinePanel {
   flex-shrink: 0;
 }
 
+/* 篇目搜索（设计规范 §4.11 v1.11） */
+.files-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  margin-bottom: 8px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: var(--fill);
+}
+.files-search:focus-within {
+  border-color: var(--accent);
+}
+.files-search-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+}
+.files-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  outline: none;
+}
+.files-search input::placeholder {
+  color: var(--text-tertiary);
+}
+.files-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  color: var(--text-tertiary);
+  background: transparent;
+  border: 0;
+  border-radius: var(--r-full);
+  cursor: default;
+}
+.files-search-clear:hover {
+  color: var(--text-secondary);
+}
+.files-search-clear svg {
+  width: 12px;
+  height: 12px;
+}
+.files-search-clear[hidden] {
+  display: none;
+}
+.search-summary {
+  padding: 2px 8px 8px;
+  font-size: 13px;
+  color: var(--text-tertiary);
+}
+.search-result {
+  padding-bottom: 4px;
+}
+.search-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  font-size: 14px;
+  border-radius: var(--r-sm);
+  cursor: default;
+  transition: background var(--dur-fast) var(--ease);
+}
+.search-file:hover {
+  background: var(--fill);
+}
+.search-name {
+  display: flex;
+  flex: 1;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.search-count {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.search-dir,
+.search-snip {
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.search-dir {
+  padding-bottom: 2px;
+  color: var(--text-tertiary);
+}
+.search-snip {
+  line-height: 18px;
+  color: var(--text-secondary);
+}
+.search-result mark {
+  color: inherit;
+  background: var(--mark);
+  border-radius: 2px;
+}
+.search-status {
+  padding-top: 16px;
+}
+.search-empty .search-hint {
+  margin: 4px 0 0;
+  font-size: 12px;
+}
+
 /* 标题栏中的编辑 / 阅读滑块 */
 .mode-switch .seg-item {
   min-width: 48px;

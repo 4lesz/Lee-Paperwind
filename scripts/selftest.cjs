@@ -1036,12 +1036,18 @@ app.on('browser-window-created', (_e, win) => {
       await js(`T.click('#docName'); await T.sleep(200); return true`)
       await fillName('#docNameInput', '篇目改名')
       await key('Return')
-      await wait(600)
-      const f29exists = await js(`return {
+      // 重名检查是异步的：轮询等提示出现，避免偶发在 600ms 内还没弹
+      let f29toast = null
+      for (let i = 0; i < 14 && !f29toast; i++) {
+        f29toast = await js(`return (document.querySelector('.toast.show') || {}).textContent || null`)
+        if (!f29toast) await wait(150)
+      }
+      const f29raw = await js(`return {
         name: document.getElementById('docName').textContent,
         toast: (document.querySelector('.toast.show') || {}).textContent || null,
         open: !document.getElementById('docNameInput').hidden,
       }`)
+      const f29exists = { ...f29raw, toast: f29raw.toast || f29toast }
       const f29oldKept = fs.existsSync(path.join(vDir, '改名后.md'))
       await js(`T.click('#docName'); await T.sleep(200); return true`)
       await fillName('#docNameInput', '非法/名字:测试')
@@ -1151,6 +1157,178 @@ app.on('browser-window-created', (_e, win) => {
       check('AC-N45', '打开文件夹后篇目列表停在顶部（上次读到的那篇在最下面也不跟过去）；普通换篇仍定位到当前篇',
         n45a.max > 0 && n45a.scroll > 0 && n45a.cur === '40-篇40.md' && n45b.scroll === 0 && n45b.cur === '40-篇40.md',
         { jump: n45a, open: n45b })
+
+      // ---- 篇目树搜索（PRD §3.6 v0.14，设计规范 §4.11 v1.11，AC-N46–N50）----
+      const searchDir = path.join(outDir, 'v031 篇目搜索')
+      fs.rmSync(searchDir, { recursive: true, force: true })
+      fs.mkdirSync(path.join(searchDir, '子'), { recursive: true })
+      const sFiles = {
+        '01-开篇.md': '# 开篇\n\n这是第一段。\n\n今天天气不错。',
+        '02-第二章.md': '# 第二章\n\n第二章从这里开始。\n\n中间一段。\n\n最后又提到第二章，还有第二章。',
+        '05-夜航.md': '# 第五章\n\n正文没有那个词。',
+        '07-大小写.md': '# 大小写\n\n这里写着 PaperWind 编辑器。',
+        '06-忽略.txt': '夜航不该被搜到。',
+        '子/03-深藏.md': '# 深藏\n\n深藏的第二段里写着 夜航 和 夜航。',
+        '子/04-无关.md': '# 无关\n\n普通内容。',
+      }
+      for (const [n, body] of Object.entries(sFiles)) fs.writeFileSync(path.join(searchDir, n), body, 'utf8')
+      // 搜索前后文件夹内容必须完全一致（AC-N50）：记录文件名、大小、修改时间
+      const snapDir = (d) => {
+        const out = []
+        const walk = (x) => {
+          for (const e of fs.readdirSync(x, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+            const p = path.join(x, e.name)
+            if (e.isDirectory()) { out.push('D ' + path.relative(d, p)); walk(p) }
+            else { const st = fs.statSync(p); out.push(`F ${path.relative(d, p)} ${st.size} ${Math.round(st.mtimeMs)}`) }
+          }
+        }
+        walk(d)
+        return out
+      }
+      const sSnap0 = snapDir(searchDir)
+      const setQuery = (q) => js(`
+        const el = document.getElementById('filesSearchInput')
+        if (!el) return false
+        el.focus()
+        el.value = ${JSON.stringify(q)}
+        el.dispatchEvent(new Event('input', { bubbles: true }))
+        return true`)
+      const sState = () => js(`return {
+        value: document.getElementById('filesSearchInput')?.value ?? null,
+        summary: document.querySelector('.search-summary')?.textContent || null,
+        empty: !!document.querySelector('.search-empty'),
+        results: [...document.querySelectorAll('.search-result')].map((li) => ({
+          name: li.querySelector('.search-name')?.textContent || '',
+          dir: li.querySelector('.search-dir')?.textContent || '',
+          snips: li.querySelectorAll('.search-snip').length,
+          count: li.querySelector('.search-count')?.textContent || '',
+        })),
+        marks: [...document.querySelectorAll('.search-result mark')].map((m) => m.textContent),
+        snipTexts: [...document.querySelectorAll('.search-snip')].map((x) => x.textContent),
+        tree: document.querySelectorAll('#filesList .file-item').length,
+        focused: document.activeElement?.id === 'filesSearchInput',
+      }`)
+      const clickResult = (re) => js(`
+        const li = [...document.querySelectorAll('.search-result')].find((x) => ${JSON.stringify(re)}.length && new RegExp(${JSON.stringify(re)}).test(x.dataset.path || ''))
+        if (!li) return false
+        li.querySelector('.search-file')?.click()
+        return true`)
+
+      await js(`T.click('#sideSlot .seg-item[data-value=files]'); await T.sleep(200); return true`)
+      await js(`await window.__test.openFolder(${JSON.stringify(searchDir)}); await T.sleep(900); return true`)
+
+      // AC-N46 搜篇名 + 正文、不区分大小写、每篇最多 3 条片段、3+
+      await setQuery('第二章')
+      await wait(1200)
+      const n46a = await sState()
+      await setQuery('paperwind')
+      await wait(1200)
+      const n46b = await sState()
+      check('AC-N46', '搜索同时匹配篇目名称和正文全文（不区分大小写）；每篇最多列 3 条命中片段，命中更多显示 3+',
+        n46a.value === '第二章' && n46a.summary === '1 篇匹配' && n46a.results.length === 1 &&
+          n46a.results[0].name === '02第二章' && n46a.results[0].count === '3+' && n46a.results[0].snips === 3 &&
+          n46a.snipTexts.every((t) => t.includes('第二章')) && n46a.marks.filter((m) => m === '第二章').length >= 3 &&
+          n46b.value === 'paperwind' && n46b.results.length === 1 && n46b.results[0].name === '07大小写' &&
+          n46b.marks[0] === 'PaperWind',
+        { 篇名与正文: n46a, 大小写: n46b })
+
+      // AC-N48 顺序与篇目树一致、子文件夹显示相对路径、.txt 不参与
+      await setQuery('夜航')
+      await wait(1200)
+      const n48a = await sState()
+      await setQuery('忽略')
+      await wait(1200)
+      const n48b = await sState()
+      check('AC-N48', '搜索结果顺序与篇目树一致（文件夹在前）；子文件夹文章显示相对路径；非 Markdown 文件不参与',
+        n48a.results.length === 2 && n48a.results[0].name === '03深藏' && n48a.results[0].dir === '子' &&
+          n48a.results[0].snips >= 1 && n48a.results[1].name === '05夜航' && n48a.results[1].dir === '' &&
+          n48a.results[1].snips === 0 &&
+          n48b.results.length === 0 && n48b.empty && /忽略/.test(n48b.summary || '') === false,
+        { 夜航: n48a, 忽略: n48b })
+
+      // AC-N50 连续输入旧结果不覆盖新词
+      await setQuery('第二章')
+      await wait(350) // 第一次搜索已发出，再改词
+      await setQuery('夜航')
+      await wait(1200)
+      const n50stale = await sState()
+
+      // AC-N49 切大纲再切回保留；Esc 清空且焦点仍在搜索框；切换 / 重新打开文件夹清空
+      await js(`T.click('#sideSlot .seg-item[data-value=outline]'); await T.sleep(300); return true`)
+      await js(`T.click('#sideSlot .seg-item[data-value=files]'); await T.sleep(300); return true`)
+      const n49keep = await sState()
+      await js(`document.getElementById('filesSearchInput').focus(); return true`)
+      await key('Escape')
+      await wait(400)
+      const n49esc = await sState()
+      await setQuery('夜航')
+      await wait(1200)
+      await js(`await window.__test.openFolder(${JSON.stringify(scrollDir)}); await T.sleep(900); T.click('#sideSlot .seg-item[data-value=files]'); await T.sleep(200); return true`)
+      const n49switch = await sState()
+      await js(`await window.__test.openFolder(${JSON.stringify(searchDir)}); await T.sleep(900); return true`)
+      await setQuery('夜航')
+      await wait(1200)
+      await js(`await window.__test.openFolder(${JSON.stringify(searchDir)}); await T.sleep(900); return true`)
+      const n49reopen = await sState()
+      check('AC-N49', '切到大纲再切回，查询与结果保留；Esc 或 × 清空并恢复篇目树、焦点留在搜索框；切换或重新打开文件夹时清空',
+        n49keep.value === '夜航' && n49keep.results.length === 2 &&
+          n49esc.value === '' && n49esc.results.length === 0 && n49esc.tree > 0 && n49esc.focused &&
+          n49switch.value === '' && n49switch.results.length === 0 &&
+          n49reopen.value === '' && n49reopen.results.length === 0,
+        { 切页: n49keep, Esc: n49esc, 切文件夹: n49switch, 重开: n49reopen })
+
+      // AC-N47 点结果打开该篇并定位第一处；未保存时取消 / 不保存
+      await setQuery('第二章')
+      await wait(1200)
+      const n47clicked = await clickResult('02-第二章')
+      await wait(1100)
+      const n47 = await js(`return {
+        clicked: ${n47clicked},
+        path: window.__test.state.path,
+        findOpen: !document.getElementById('findbar').hidden,
+        findValue: document.getElementById('findInput').value,
+        findCount: document.getElementById('findCount').textContent,
+        currentFirst: (() => {
+          const hits = [...document.querySelectorAll('.find-hit')]
+          return !!hits.length && hits[0].classList.contains('find-current') && hits[0].textContent === '第二章'
+        })(),
+      }`)
+      await js(`T.e().chain().focus('end').insertContent('脏标记').run(); await T.sleep(400); return true`)
+      // 当前结果是「第二章」的，不含 05：先搜「夜航」再点
+      await setQuery('夜航')
+      await wait(1200)
+      fake.box = []
+      fake.boxAnswer = 2
+      const cancelClicked = await clickResult('05-夜航')
+      await wait(900)
+      const n47cancel = await js(`return { path: window.__test.state.path, dirty: T.dirty(), md: T.md().includes('脏标记'), list: document.querySelectorAll('.search-result').length }`)
+      const boxCancel = fake.box.slice()
+      // 重新搜一次，确保结果列表就绪，再选「不保存」
+      await setQuery('夜航')
+      await wait(1200)
+      fake.box = []
+      fake.boxAnswer = 1
+      const discardClicked = await clickResult('05-夜航')
+      await wait(1400)
+      const n47discard = await js(`return { path: window.__test.state.path, dirty: T.dirty() }`)
+      const boxDiscard = fake.box.slice()
+      check('AC-N47', '点搜索结果打开该篇并用查找条定位到第一处匹配；有未保存修改时取消留在原篇、不保存则跳转',
+        n47.clicked && vSame(n47.path, path.join(searchDir, '02-第二章.md')) &&
+          n47.findOpen && n47.findValue === '第二章' && n47.findCount === '1/4' && n47.currentFirst &&
+          cancelClicked && n47cancel.path && vSame(n47cancel.path, path.join(searchDir, '02-第二章.md')) &&
+          n47cancel.dirty && n47cancel.md && boxCancel.length === 1 &&
+          discardClicked && vSame(n47discard.path, path.join(searchDir, '05-夜航.md')) && !n47discard.dirty && boxDiscard.length === 1,
+        { 打开: n47, 取消: n47cancel, 取消点击: cancelClicked, 取消弹窗: boxCancel, 不保存: n47discard, 不保存点击: discardClicked, 不保存弹窗: boxDiscard })
+
+      // 清理：关闭查找条、清空搜索，恢复篇目树
+      await js(`document.getElementById('findClose')?.click(); document.getElementById('filesSearchClear')?.click(); await T.sleep(400); return true`)
+      const sSnap1 = snapDir(searchDir)
+      check('AC-N50', '连续输入时旧请求不会覆盖新词的结果；搜索前后文件夹内容完全一致（不写索引 / 缓存）',
+        n50stale.results.length === 2 && n50stale.results[0].name === '03深藏' &&
+          n50stale.results[1].name === '05夜航' &&
+          !n50stale.results.some((r) => /02第二章/.test(r.name)) &&
+          JSON.stringify(sSnap0) === JSON.stringify(sSnap1),
+        { 快速改词后: n50stale, 文件变化: sSnap0.filter((x) => !sSnap1.includes(x)).concat(sSnap1.filter((x) => !sSnap0.includes(x))) })
 
       // AC-E18 列表退格：空列表项 / 第一项行首按 Backspace 退出列表变回正文（2026-12-03 试用反馈）
       const e18 = await js(`

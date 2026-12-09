@@ -18,12 +18,137 @@ export const dirOfPath = (p) => (p ? p.replace(/[\\/][^\\/]*$/, '') : null)
 // p 是否在文件夹 root 之内（含 root 本身）
 export const isWithin = (p, root) => !!p && !!root && (norm(p) === norm(root) || norm(p).startsWith(norm(root) + '\\'))
 
-export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOpen, onOpenFolder, onListed, getIndex, isEditing, onTurn, onEditIndex, onMissing, onNew, onNewInFolder, onNewNext, onRename }) {
+export function createFolderNav({ api, listEl, footEl, pagerEl, searchBar, getCurrent, onOpen, onOpenFolder, onListed, getIndex, isEditing, onTurn, onEditIndex, onMissing, onNew, onNewInFolder, onNewNext, onRename, onSearchOpen }) {
   // dir：树的根；files：树里全部文章（按树的顺序）；tree：根下的条目
   const nav = { dir: null, name: '', files: [], tree: [], truncated: false }
   const expanded = new Set() // 手动展开的文件夹（本次运行期间保持）
   const collapsed = new Set() // 手动收起的文件夹（即使当前文章在里面也保持收起）
   let seq = 0
+
+  // ---- 篇目搜索（PRD §3.6 v0.14，设计规范 §4.11 v1.11）----
+  const searchInput = searchBar?.input || null
+  const searchClear = searchBar?.clear || null
+  let query = '' // 当前搜索词（去掉首尾空白）
+  let searching = false
+  let searchRes = null // { files, truncated }
+  let searchSeq = 0 // 丢弃过期的搜索结果
+  let searchTimer = 0
+
+  // 把 text 里的关键词标成 <mark>；给了 start/len 时只标指定位置（命中片段）
+  function markText(text, q, start = -1, len = 0) {
+    if (!text) return ''
+    if (start >= 0) {
+      return `${escapeHtml(text.slice(0, start))}<mark>${escapeHtml(text.slice(start, start + len))}</mark>${escapeHtml(text.slice(start + len))}`
+    }
+    const needle = q.toLowerCase()
+    const lower = text.toLowerCase()
+    let i = lower.indexOf(needle)
+    if (i === -1) return escapeHtml(text)
+    let out = ''
+    let last = 0
+    while (i !== -1) {
+      out += escapeHtml(text.slice(last, i)) + '<mark>' + escapeHtml(text.slice(i, i + needle.length)) + '</mark>'
+      last = i + needle.length
+      i = lower.indexOf(needle, last)
+    }
+    return out + escapeHtml(text.slice(last))
+  }
+
+  function resetSearch() {
+    clearTimeout(searchTimer)
+    searchSeq++
+    query = ''
+    searching = false
+    searchRes = null
+    if (searchInput) searchInput.value = ''
+    if (searchClear) searchClear.hidden = true
+  }
+
+  async function runSearch() {
+    const q = query
+    if (!q || !nav.dir) {
+      searching = false
+      searchRes = null
+      render()
+      return
+    }
+    const my = ++searchSeq
+    searching = true
+    render()
+    let res = null
+    try {
+      res = await api.searchFolder(nav.dir, q)
+    } catch {}
+    if (my !== searchSeq || q !== query) return // 期间又输入了别的词
+    searching = false
+    searchRes = res && !res.error ? { files: res.files || [], truncated: !!res.truncated } : { files: [], truncated: false }
+    render()
+  }
+
+  function onSearchInput() {
+    const first = !query
+    query = searchInput.value.trim()
+    if (searchClear) searchClear.hidden = !searchInput.value
+    clearTimeout(searchTimer)
+    if (!query) {
+      searchSeq++
+      searching = false
+      searchRes = null
+      render()
+      return
+    }
+    if (first) (listEl.closest('.sidebar') || listEl).scrollTop = 0 // 让搜索框和结果都露出来
+    searching = true // 先显示「正在搜索…」，约 0.25 秒后真正开始
+    searchSeq++
+    render()
+    searchTimer = setTimeout(runSearch, 250)
+  }
+
+  function clearSearch({ focus = true } = {}) {
+    resetSearch()
+    render()
+    if (focus) searchInput?.focus()
+  }
+
+  function renderSearchResults() {
+    if (searching) {
+      listEl.innerHTML = '<li class="files-empty search-status">正在搜索…</li>'
+      return
+    }
+    if (!searchRes) {
+      listEl.innerHTML = ''
+      return
+    }
+    if (!searchRes.files.length) {
+      listEl.innerHTML = `<li class="files-empty search-empty"><p>没有找到“${escapeHtml(query)}”</p><p class="search-hint">只搜索当前文件夹里的文章</p></li>`
+      return
+    }
+    const items = []
+    const summary = document.createElement('li')
+    summary.className = 'search-summary'
+    summary.textContent = searchRes.truncated
+      ? `超过 ${searchRes.files.length} 篇，只显示前 ${searchRes.files.length} 篇`
+      : `${searchRes.files.length} 篇匹配`
+    items.push(summary)
+    for (const f of searchRes.files) {
+      const li = document.createElement('li')
+      li.className = 'search-result'
+      li.dataset.path = f.path
+      li.title = f.path
+      const { prefix, title } = splitName(f.name)
+      const total = f.count + (f.nameHit ? 1 : 0)
+      const dir = dirOfPath(f.path)
+      const rel = dir && nav.dir && !sameFile(dir, nav.dir) ? f.path.slice(nav.dir.length + 1).replace(/[\\/][^\\/]*$/, '').replace(/\\/g, '/') : ''
+      const snips = f.matches.map((m) => `<div class="search-snip">${markText(m.text, query, m.start, m.len)}</div>`).join('')
+      li.innerHTML = `<div class="search-file">
+          <span class="search-name">${prefix ? `<span class="file-prefix">${markText(prefix, query)}</span>` : ''}<span class="file-title">${markText(title, query)}</span></span>
+          <span class="search-count">${total > 3 ? '3+' : total}</span>
+        </div>${rel ? `<div class="search-dir">${escapeHtml(rel)}</div>` : ''}${snips}`
+      li.querySelector('.search-file').onclick = () => onSearchOpen?.(f.path, query)
+      items.push(li)
+    }
+    listEl.replaceChildren(...items)
+  }
 
   // root：明确把 dir 作为新的根（打开文件夹）；否则 dir 在当前树内时保持原来的根
   // scroll：'top' 打开文件夹时从顶部看起；不传则在同一棵树里换篇时定位当前篇、自动刷新时保持不动
@@ -32,11 +157,13 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
       nav.dir = null
       nav.files = []
       nav.tree = []
+      resetSearch()
       api.watchFolder(null)
       render()
       onListed?.(nav)
       return nav
     }
+    if (root) resetSearch() // 打开 / 重新打开文件夹时清空搜索（§4.11 v1.11）
     const target = !root && nav.dir && isWithin(dir, nav.dir) ? nav.dir : dir
     if (!force && nav.dir && sameFile(nav.dir, target)) {
       scrollMode = scroll || 'current' // 在同一棵树里换了一篇：把它滚进视野
@@ -51,6 +178,7 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
       expanded.clear()
       collapsed.clear()
       scrollMode = scroll || 'current' // 打开文件夹时用 'top'：不跟着上次读到的那篇滚到列表最下面
+      resetSearch() // 换文件夹时清空搜索（§4.11 v1.11）
     } // 同一文件夹的自动刷新（文件增删）：保持用户当前滚动位置
     nav.dir = res.dir
     nav.name = res.name
@@ -60,6 +188,7 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
     api.watchFolder(res.dir)
     render()
     onListed?.(nav)
+    if (!changed && query) runSearch() // 同一文件夹里文件变了：结果跟着刷新
     return nav
   }
 
@@ -130,6 +259,11 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
       // 否则用户正在输入的输入框会被换掉，名字白输（2026-12-03 自测中偶发）
       renderPager()
       return
+    } else if (query) {
+      renderSearchResults()
+      footEl.hidden = false
+      footEl.innerHTML = `<span class="folder-icon">${icons.folder}</span><span class="folder-name">${escapeHtml(nav.name)}</span>`
+      footEl.title = nav.dir
     } else {
       const items = []
       const build = (list, depth) => {
@@ -367,6 +501,18 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, getCurrent, onOp
     scrollMode = 'current' // 新建 / 保存后把这一篇滚进视野
     render()
   }
+
+  if (searchInput) {
+    searchInput.addEventListener('input', onSearchInput)
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        clearSearch()
+      }
+    })
+  }
+  if (searchClear) searchClear.onclick = () => clearSearch()
 
   api.onFolderChanged(async (dir) => {
     if (nav.dir && sameFile(nav.dir, dir)) await setDir(dir, { force: true })

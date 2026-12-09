@@ -269,6 +269,7 @@ export function createFind({ editor, scroller, getMode, onNeedEdit }) {
     'keydown',
     (e) => {
       if (bar.hidden || e.key !== 'Escape') return
+      if (e.target?.closest?.('.files-search')) return // 篇目搜索框自己的 Esc 用来清空查询
       e.preventDefault()
       e.stopPropagation()
       close()
@@ -276,9 +277,22 @@ export function createFind({ editor, scroller, getMode, onNeedEdit }) {
     true
   )
 
+  // 从篇目搜索结果进入：打开查找条、填入关键词并定位到第一处（设计规范 §4.11 v1.11）
+  function search(text) {
+    if (!text) return
+    if (getMode() === 'source') onNeedEdit()
+    bar.hidden = false
+    setReplace(false)
+    input.value = text
+    runSearch({ anchor: 0, reveal: true }) // 从文档开头找，定位到第一处
+    input.focus()
+    input.select()
+  }
+
   return {
     open,
     close,
+    search,
     onDocChange,
     isOpen: () => !bar.hidden,
   }

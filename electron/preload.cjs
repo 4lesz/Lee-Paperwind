@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('api', {
   getPathForFile: (file) => webUtils.getPathForFile(file),
   // 连续写作
   listFolder: (dir) => ipcRenderer.invoke('list-folder', dir),
+  searchFolder: (dir, query) => ipcRenderer.invoke('search-folder', dir, query),
   watchFolder: (dir) => ipcRenderer.send('watch-folder', dir),
   onFolderChanged: (cb) => ipcRenderer.on('folder-changed', (_e, dir) => cb(dir)),
   pickFolder: () => ipcRenderer.invoke('pick-folder'),

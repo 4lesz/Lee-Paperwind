@@ -36,6 +36,11 @@
         <aside class="sidebar" id="sidebar">
           <div class="side-switch" id="sideSlot"></div>
           <div class="side-panel" id="filesPanel">
+            <div class="files-search">
+              <span class="files-search-icon" aria-hidden="true"></span>
+              <input id="filesSearchInput" type="text" placeholder="搜索篇目和正文" aria-label="搜索篇目和正文" autocomplete="off" spellcheck="false" />
+              <button class="files-search-clear" id="filesSearchClear" type="button" aria-label="清空搜索" hidden></button>
+            </div>
             <ul id="filesList"></ul>
             <div class="folder-foot" id="folderFoot"></div>
           </div>

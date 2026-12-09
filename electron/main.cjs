@@ -708,6 +708,76 @@ ipcMain.handle('list-folder', async (_e, dir) => {
   }
 })
 
+// 篇目搜索（PRD §3.6 v0.14）：当前文件夹树里，篇名 + 正文全文，纯文本、不区分大小写
+const SEARCH_MAX_FILES = 200
+const SEARCH_MAX_SNIPPETS = 3
+const SEARCH_MAX_BYTES = 2 * 1024 * 1024 // 超过 2MB 的文件只按篇名匹配，避免卡住
+const SEARCH_BUDGET_MS = 6000
+
+// 命中行裁剪成一行片段：去掉行首缩进，超长时截取命中处前后，两端加省略号
+function searchSnippet(line, hitAt, hitLen) {
+  let text = line.replace(/\s+$/, '')
+  const lead = (text.match(/^\s*/) || [''])[0].length
+  text = text.slice(lead)
+  let start = hitAt - lead
+  if (text.length > 56) {
+    const from = Math.max(0, start - 18)
+    const to = Math.min(text.length, start + hitLen + 26)
+    const pre = from > 0 ? '…' : ''
+    const post = to < text.length ? '…' : ''
+    text = pre + text.slice(from, to) + post
+    start = start - from + pre.length
+  }
+  return { text, start, len: hitLen }
+}
+
+ipcMain.handle('search-folder', async (_e, dir, query) => {
+  const q = String(query || '').trim()
+  if (!dir || !q) return { query: q, files: [], total: 0, truncated: false }
+  const started = Date.now()
+  try {
+    await fs.access(dir)
+    const budget = { left: MAX_NOTES, truncated: false }
+    const { children } = await scanDir(dir, 0, budget)
+    const all = []
+    const walk = (list) => list.forEach((c) => (c.type === 'file' ? all.push(c) : walk(c.children)))
+    walk(children) // 与篇目树同序：文件夹在前、名称自然排序
+    const needle = q.toLowerCase()
+    const files = []
+    let truncated = false
+    for (const f of all) {
+      if (files.length >= SEARCH_MAX_FILES) {
+        truncated = true
+        break
+      }
+      if (Date.now() - started > SEARCH_BUDGET_MS) break
+      const name = path.basename(f.path)
+      const nameHit = name.replace(NOTE_EXT, '').toLowerCase().includes(needle)
+      let count = 0
+      const matches = []
+      try {
+        const st = await fs.stat(f.path)
+        if (st.size <= SEARCH_MAX_BYTES) {
+          const lines = (await fs.readFile(f.path, 'utf8')).split(/\r?\n/)
+          for (let i = 0; i < lines.length; i++) {
+            const lower = lines[i].toLowerCase()
+            let at = lower.indexOf(needle)
+            while (at !== -1) {
+              count++
+              if (matches.length < SEARCH_MAX_SNIPPETS) matches.push(searchSnippet(lines[i], at, needle.length))
+              at = lower.indexOf(needle, at + needle.length)
+            }
+          }
+        }
+      } catch {}
+      if (nameHit || count) files.push({ path: f.path, name, nameHit, count, matches })
+    }
+    return { query: q, files, total: files.length, truncated }
+  } catch (err) {
+    return { query: q, files: [], total: 0, truncated: false, error: String(err.code || err) }
+  }
+})
+
 // 每个窗口监视当前文件夹，文件增删改名时通知页面刷新篇目
 const watchers = new Map()
 ipcMain.on('watch-folder', (e, dir) => {

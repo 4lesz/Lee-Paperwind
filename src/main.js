@@ -285,6 +285,8 @@ btn('open').addEventListener('contextmenu', (e) => {
 })
 if (api.mica) document.documentElement.classList.add('mica')
 document.querySelector('.drop-icon').innerHTML = icons.file
+document.querySelector('.files-search-icon').innerHTML = icons.search
+$('filesSearchClear').innerHTML = icons.close
 
 // 顶栏文件名就地改名（PRD §3.1 v0.10）
 const docNameEl = $('docName')
@@ -863,6 +865,7 @@ const folderNav = createFolderNav({
   listEl: $('filesList'),
   footEl: $('folderFoot'),
   pagerEl: $('pager'),
+  searchBar: { input: $('filesSearchInput'), clear: $('filesSearchClear') },
   getCurrent: () => ({ path: state.pendingPath || state.path, dirty: state.dirty }),
   onOpen: (p) => gotoFile(p),
   onOpenFolder: () => runCommand('openFolder'),
@@ -875,6 +878,11 @@ const folderNav = createFolderNav({
   onNewInFolder: (dir) => newDoc(dir), // 子文件夹右键「新建文章」（§3.6）
   onNewNext: () => newNextDoc(), // 最后一篇的「＋ 新建下一篇」（§4.13 v1.10）
   onRename: (p, v) => renamePath(p, v), // 篇目树右键重命名（§3.1 v0.10）
+  // 点篇目搜索结果：打开该篇（含未保存询问），再用正文查找条定位到第一处（§4.11 v1.11）
+  onSearchOpen: async (p, q) => {
+    const ok = await gotoFile(p)
+    if (ok !== false) find.search(q)
+  },
   onListed: async (nav) => {
     refreshIndex(true) // 篇目变化后，指定的目标是否存在可能随之变化
     // 默认段：有 2 篇及以上时显示篇目；用户手动选过则尊重选择（§4.11）
