@@ -10,6 +10,7 @@ import { Node, Mark, mergeAttributes } from '@tiptap/core'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { resolveImageSrc, isSafeHref } from './paths.js'
+import { askFields } from './ui.js'
 
 const escapeAttr = (s) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
@@ -238,7 +239,7 @@ export const HtmlBlock = Node.create({
             const tag = document.createElement('span')
             tag.className = 'html-label'
             tag.textContent = 'HTML'
-            tag.dataset.tip = 'HTML（在源码模式中编辑）'
+            tag.dataset.tip = 'HTML（单击编辑）'
             dom.append(box, tag)
           } else {
             kind = 'chip'
@@ -250,6 +251,24 @@ export const HtmlBlock = Node.create({
         }
         dom.dataset.kind = kind
       }
+      // 编辑模式单击渲染出的 HTML 块：弹出源码编辑框，保存后原位重渲染（设计规范 §5.1 v1.12）
+      dom.addEventListener('click', (e) => {
+        if (!editor.isEditable || dom.dataset.kind !== 'render') return
+        e.preventDefault()
+        const pos = getPos()
+        if (typeof pos !== 'number') return
+        const raw = node.attrs.html
+        const tail = raw.match(/\n*$/)[0] // 保留文件里原有的结尾换行，避免无谓的差异
+        askFields({ title: '编辑 HTML', fields: [{ label: 'HTML', value: raw.trim(), multiline: true, rows: 14 }] }).then(
+          (values) => {
+            if (!values) return
+            const html = values[0] + tail
+            if (html === raw) return
+            editor.view.dispatch(editor.state.tr.setNodeMarkup(pos, undefined, { html }))
+            editor.commands.focus(undefined, { scrollIntoView: false })
+          }
+        )
+      })
       render()
       return {
         dom,

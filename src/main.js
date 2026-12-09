@@ -3,7 +3,7 @@ import { icons } from './icons.js'
 import { createEditor, setDocDir, CODE_LANGUAGES } from './editor.js'
 import { buildToolbar } from './toolbar.js'
 import { toast, askFields, askChoice, pickItem, createSegmented, setTipResolver, openPopover } from './ui.js'
-import { createFolderNav, sameFile, isWithin, splitName } from './folder.js'
+import { createFolderNav, sameFile, isWithin, dirOfPath, splitName } from './folder.js'
 import { buildExportHtml } from './export.js'
 import { parseIndex, setIndexInRaw, setIndexInText, splitFrontMatter, FM_META } from './front-matter.js'
 import { findHeading, scrollToPos, capturePosition, restorePosition } from './position.js'
@@ -669,6 +669,44 @@ async function openViaDialog() {
   if (doc) loadDoc(doc)
 }
 
+// 当前篇被删除后的接续目标（PRD §3.6 v0.16）：优先用翻页索引指定的下一篇；
+// 没有就取同一文件夹里排在它后面的一篇，已经是最后一篇就取前面一篇
+function nextAfterDeleted(p, list) {
+  const t = folderNav.target('next')
+  if (t?.kind === 'file' && t.path && !sameFile(t.path, p)) return { path: t.path, side: 'next' }
+  const dir = dirOfPath(p)
+  const sibs = (list || folderNav.siblingsOf(p)).filter((f) => sameFile(dirOfPath(f.path), dir))
+  const i = sibs.findIndex((f) => sameFile(f.path, p))
+  if (i < 0) return null
+  if (sibs[i + 1]) return { path: sibs[i + 1].path, side: 'next' }
+  if (sibs[i - 1]) return { path: sibs[i - 1].path, side: 'prev' }
+  return null
+}
+
+// 删除篇目（PRD §3.6 v0.16）：右键 / 顶栏菜单入口，确认后移到系统回收站；
+// 删的是当前篇时，篇目刷新后由 onListed 自动接续下一篇（没有就上一篇）
+async function deleteFile(p) {
+  if (!p) return false
+  const name = splitName(String(p).split(/[\\/]/).pop() || '').title
+  const go = await askChoice({
+    title: '删除文件',
+    message: `将「${name}」移到回收站？可以在系统回收站里恢复。`,
+    buttons: [
+      { label: '取消', value: false },
+      { label: '删除', value: true, primary: true },
+    ],
+  })
+  if (!go) return false
+  const res = await api.deleteFile(p)
+  if (!res || res.error) {
+    toast('删除失败')
+    return false
+  }
+  if (!sameFile(p, state.path)) toast('已移到回收站')
+  folderNav.refresh() // 立即刷新篇目；删的是当前篇时这里会触发自动接续（AC-N51）
+  return true
+}
+
 async function newDoc(dir = null) {
   if (!(await okToDiscard())) return
   // 新建是开始写：当前在阅读 / 源码模式时回到编辑模式，否则新文档只读、直接打字没反应（2026-12-03 试用反馈）
@@ -712,6 +750,8 @@ function openMoreMenu() {
       { separator: true },
       { label: '导出 PDF…', icon: 'download', run: () => runCommand('exportPdf') },
       { label: '导出 HTML…', icon: 'download', run: () => runCommand('exportHtml') },
+      { separator: true },
+      { label: '删除这篇…', icon: 'trash', danger: true, run: () => runCommand('deleteDoc') },
     ],
     { className: 'more', align: 'right' }
   )
@@ -749,13 +789,43 @@ function applyMode(mode) {
   folderNav?.render()
 }
 
-function toggleOutline() {
-  const hidden = document.body.classList.toggle('no-outline')
+// 侧栏显示 / 收起：手动操作以用户为准；窗口跨过 960px 边界时自动收起 / 恢复（设计规范 §4.11 v1.12）
+const AUTO_COLLAPSE_WIDTH = 960
+let autoCollapsed = false // 这次收起是自动做的，变宽时要自动恢复
+let wasNarrow = false
+
+function setOutlineHidden(hidden, { persist = true } = {}) {
+  document.body.classList.toggle('no-outline', hidden)
   btn('outline').classList.toggle('active', !hidden)
+  if (!persist) return
   try {
     localStorage.setItem('outlineHidden', hidden ? '1' : '0')
   } catch {}
 }
+
+function toggleOutline() {
+  autoCollapsed = false // 用户手动点了按钮，之后不再自动收起 / 恢复
+  setOutlineHidden(!document.body.classList.contains('no-outline'))
+}
+
+let outlineResizeTimer = 0
+window.addEventListener('resize', () => {
+  clearTimeout(outlineResizeTimer)
+  outlineResizeTimer = setTimeout(() => {
+    const narrow = window.innerWidth < AUTO_COLLAPSE_WIDTH
+    if (narrow === wasNarrow) return
+    wasNarrow = narrow
+    if (narrow) {
+      if (!document.body.classList.contains('no-outline')) {
+        autoCollapsed = true
+        setOutlineHidden(true, { persist: false })
+      }
+    } else if (autoCollapsed) {
+      autoCollapsed = false
+      setOutlineHidden(false, { persist: false })
+    }
+  }, 100)
+})
 
 const isDark = () =>
   document.documentElement.dataset.theme
@@ -878,6 +948,7 @@ const folderNav = createFolderNav({
   onNewInFolder: (dir) => newDoc(dir), // 子文件夹右键「新建文章」（§3.6）
   onNewNext: () => newNextDoc(), // 最后一篇的「＋ 新建下一篇」（§4.13 v1.10）
   onRename: (p, v) => renamePath(p, v), // 篇目树右键重命名（§3.1 v0.10）
+  onDelete: (p) => deleteFile(p), // 篇目树右键删除，移到回收站（§3.6 v0.16）
   // 点篇目搜索结果：打开该篇（含未保存询问），再用正文查找条定位到第一处（§4.11 v1.11）
   onSearchOpen: async (p, q) => {
     const ok = await gotoFile(p)
@@ -887,10 +958,21 @@ const folderNav = createFolderNav({
     refreshIndex(true) // 篇目变化后，指定的目标是否存在可能随之变化
     // 默认段：有 2 篇及以上时显示篇目；用户手动选过则尊重选择（§4.11）
     if (!sideChoice) setSideTab(nav.files.length >= 2 ? 'files' : 'outline')
-    // 当前篇在资源管理器里被删除：保留内容并标为未保存（AC-N12）
+    // 当前篇被删除（资源管理器或软件内删除）：不管有没有未保存修改，都自动接续下一篇；
+    // 已经是最后一篇就翻回上一篇；只剩这一篇时没有可接续的篇目，保留内容并标为未保存（AC-N12、AC-N51）
     if (state.path && isWithin(state.path, nav.dir) && !nav.truncated && !nav.files.some((f) => sameFile(f.path, state.path))) {
       const st = await api.statPath(state.path)
       if (!st.exists) {
+        const next = nextAfterDeleted(state.path, nav.prevFiles)
+        if (next) {
+          state.savedMd = null
+          state.dirty = false // 文件已经不在了：不走「保存 / 不保存」询问，直接翻走
+          const ok = await gotoFile(next.path, { turn: false })
+          if (ok !== false) {
+            toast(next.side === 'next' ? '当前篇已被删除，已翻到下一篇' : '当前篇已被删除，已翻回上一篇')
+            return
+          }
+        }
         state.savedMd = null
         state.dirty = true
         reportState()
@@ -917,7 +999,7 @@ const linkBurst = createLinkBurst({
 })
 // 设置里可选的新动效（§6.6c）：卷纸翻书、墨迹晕散、风吹纸页、轻盈淡入
 const jumpFx = createJumpFx({ api, paperEl, sheetEl: document.querySelector('.sheet'), contentEl: $('editor'), getExcludes: fxExcludes })
-const settings = createSettings()
+const settings = createSettings({ api })
 
 // 翻页方向：按篇目顺序，往后翻为 1、往前翻为 -1；不在同一篇目列表中时为 0（不播放）
 function turnDirection(from, p) {
@@ -1361,6 +1443,8 @@ async function runCommand(cmd) {
       return exportDoc('pdf')
     case 'exportHtml':
       return exportDoc('html')
+    case 'deleteDoc':
+      return deleteFile(state.path)
     case 'more':
       return openMoreMenu()
     case 'theme':
@@ -1393,6 +1477,12 @@ api.onOpenDoc(async (doc) => {
   if (state.path === doc.path) return
   if (!(await okToDiscard())) return
   loadDoc(doc)
+})
+// Agent 通过 MCP 改完磁盘上的这一篇：主进程已确认没有未保存修改，直接从磁盘重新载入
+api.onAgentReload((doc) => {
+  if (!doc || !state.path || !sameFile(state.path, doc.path)) return
+  loadDoc(doc)
+  toast('Agent 已更新这一篇')
 })
 
 // Ctrl+K 链接
@@ -1473,11 +1563,17 @@ window.addEventListener(
 try {
   const t = localStorage.getItem('theme')
   if (t) applyTheme(t)
-  if (localStorage.getItem('outlineHidden') === '1') toggleOutline()
+  if (localStorage.getItem('outlineHidden') === '1') setOutlineHidden(true, { persist: false })
   else btn('outline').classList.add('active')
 } catch {}
+// 启动时窗口已经是窄的：先按偏好显示，再自动收起（不写入偏好）
+wasNarrow = window.innerWidth < AUTO_COLLAPSE_WIDTH
+if (wasNarrow && !document.body.classList.contains('no-outline')) {
+  autoCollapsed = true
+  setOutlineHidden(true, { persist: false })
+}
 syncThemeIcon()
 document.body.dataset.mode = 'edit'
 loadDoc({})
 // 自测脚本使用的调试入口
-window.__test = { loadDoc, newDoc, newNextDoc, nextPrefixOf, prefixedName, buildExportHtml, state, gotoFile, openFolder, folderNav, handleLink, pageTurn, linkBurst, jumpFx, editIndex, applyIndex, goSide, relLink, joinPath, save, find }
+window.__test = { loadDoc, newDoc, newNextDoc, nextPrefixOf, prefixedName, buildExportHtml, state, gotoFile, openFolder, folderNav, handleLink, pageTurn, linkBurst, jumpFx, editIndex, applyIndex, goSide, relLink, joinPath, save, find, deleteFile }

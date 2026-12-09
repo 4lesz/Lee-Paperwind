@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('api', {
   readFile: (p) => ipcRenderer.invoke('read-file', p),
   saveFile: (opts) => ipcRenderer.invoke('save-file', opts),
   renameFile: (opts) => ipcRenderer.invoke('rename-file', opts),
+  deleteFile: (p) => ipcRenderer.invoke('delete-file', p),
   pickImage: () => ipcRenderer.invoke('pick-image'),
   saveImage: (opts) => ipcRenderer.invoke('save-image', opts),
   confirmDiscard: () => ipcRenderer.invoke('confirm-discard'),
@@ -40,5 +41,10 @@ contextBridge.exposeInMainWorld('api', {
   rootFor: (p) => ipcRenderer.invoke('memory-root-for', p),
   memorySet: (kind, p, value) => ipcRenderer.send('memory-set', kind, p, value),
   onOpenDoc: (cb) => ipcRenderer.on('open-doc', (_e, doc) => cb(doc)),
+  onAgentReload: (cb) => ipcRenderer.on('agent-reload', (_e, doc) => cb(doc)),
   onMenu: (cb) => ipcRenderer.on('menu', (_e, cmd) => cb(cmd)),
+  // Agent 接入（PRD §3.10）：状态 / 开关 / 手动白名单文件夹
+  agentStatus: () => ipcRenderer.invoke('agent-status'),
+  agentSet: (patch) => ipcRenderer.invoke('agent-set', patch),
+  agentPickRoot: () => ipcRenderer.invoke('agent-pick-root'),
 })

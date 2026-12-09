@@ -32,6 +32,7 @@ export const icons = {
   up: svg('<path d="m7 14 5-5 5 5"/>', 16),
   down: svg('<path d="m7 10 5 5 5-5"/>', 16),
   close: svg('<path d="M6 6l12 12M18 6 6 18"/>', 16),
+  trash: svg('<path d="M4 7h16"/><path d="M9 7V4.5h6V7"/><path d="m6.5 7 1 13h9l1-13"/><path d="M10 11v6M14 11v6"/>', 16),
   check: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>', 16),
   pencil: svg('<path d="M14.5 5.5l4 4L9 19H5v-4z"/><path d="m12.5 7.5 4 4"/>', 14),
   folder: svg('<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.6l2 2h7.4A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5z"/>', 14),

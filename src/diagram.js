@@ -6,6 +6,7 @@
 import { Extension } from '@tiptap/core'
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
+import { icons } from './icons.js'
 
 const key = new PluginKey('mermaidDiagram')
 const DEBOUNCE = 300
@@ -209,6 +210,115 @@ function widget(view, index, code, theme) {
   return box
 }
 
+// ---------------- 放大查看（设计规范 §5.2 v1.12） ----------------
+// 阅读模式单击、编辑模式双击图打开全屏浮层：滚轮缩放 30%–400%，拖动平移，双击复位；只改显示，不改文档。
+let viewer = null
+
+function openViewer(box) {
+  if (viewer || box.dataset.state !== 'ok') return
+  const source = box.querySelector('.mermaid-body svg')
+  if (!source) return
+  const back = document.activeElement
+
+  const mask = document.createElement('div')
+  mask.className = 'diagram-mask'
+  mask.innerHTML = `
+    <div class="diagram-panel" role="dialog" aria-modal="true" aria-label="流程图">
+      <button type="button" class="diagram-close" aria-label="关闭">${icons.close}</button>
+      <div class="diagram-stage"></div>
+      <div class="diagram-hint">滚轮缩放 · 拖动平移 · 双击复位</div>
+    </div>`
+  const stage = mask.querySelector('.diagram-stage')
+  const svg = source.cloneNode(true)
+  svg.removeAttribute('style') // 去掉正文里为了适应宽度写的内联样式
+  const vb = svg.viewBox?.baseVal
+  if (vb && vb.width) {
+    svg.setAttribute('width', String(vb.width))
+    svg.setAttribute('height', String(vb.height))
+  }
+  stage.appendChild(svg)
+
+  let scale = 1
+  let tx = 0
+  let ty = 0
+  const apply = () => {
+    svg.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`
+  }
+
+  const onKey = (e) => {
+    if (e.key !== 'Escape') return
+    e.preventDefault()
+    e.stopPropagation()
+    close()
+  }
+  function close() {
+    if (!viewer) return
+    viewer = null
+    window.removeEventListener('keydown', onKey, true)
+    mask.remove()
+    if (back && back.isConnected) back.focus?.()
+  }
+
+  // 滚轮以指针位置为中心缩放
+  stage.addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault()
+      const rect = stage.getBoundingClientRect()
+      const px = e.clientX - (rect.left + rect.width / 2)
+      const py = e.clientY - (rect.top + rect.height / 2)
+      const next = Math.min(4, Math.max(0.3, scale * (e.deltaY < 0 ? 1.1 : 1 / 1.1)))
+      const k = next / scale
+      tx = px - (px - tx) * k
+      ty = py - (py - ty) * k
+      scale = next
+      apply()
+    },
+    { passive: false }
+  )
+
+  // 拖动平移
+  let drag = null
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    drag = { x: e.clientX, y: e.clientY }
+    stage.setPointerCapture(e.pointerId)
+    mask.classList.add('dragging')
+  })
+  stage.addEventListener('pointermove', (e) => {
+    if (!drag) return
+    tx += e.clientX - drag.x
+    ty += e.clientY - drag.y
+    drag = { x: e.clientX, y: e.clientY }
+    apply()
+  })
+  const endDrag = () => {
+    drag = null
+    mask.classList.remove('dragging')
+  }
+  stage.addEventListener('pointerup', endDrag)
+  stage.addEventListener('pointercancel', endDrag)
+
+  // 双击图回到 100%
+  stage.addEventListener('dblclick', (e) => {
+    if (!e.target.closest?.('svg')) return
+    scale = 1
+    tx = ty = 0
+    apply()
+  })
+
+  mask.addEventListener('mousedown', (e) => {
+    if (e.target === mask || e.target === stage) close()
+  })
+  mask.querySelector('.diagram-close').onclick = close
+
+  viewer = { close }
+  document.body.appendChild(mask)
+  window.addEventListener('keydown', onKey, true)
+  mask.querySelector('.diagram-close').focus()
+}
+
 export const MermaidDiagram = Extension.create({
   name: 'mermaidDiagram',
   addProseMirrorPlugins() {
@@ -254,15 +364,28 @@ export const MermaidDiagram = Extension.create({
         props: {
           decorations: (state) => key.getState(state),
           handleDOMEvents: {
-            // 编辑模式下单击图：光标移进代码末尾，代码展开
+            // 编辑模式下单击图：光标移进代码末尾，代码展开；阅读模式下单击：放大查看（§5.2 v1.12）
             mousedown(view, event) {
               const box = event.target.closest?.('.mermaid-view')
-              if (!box || !view.editable) return false
+              if (!box) return false
+              if (!view.editable) {
+                event.preventDefault()
+                openViewer(box)
+                return true
+              }
               event.preventDefault()
               const pos = view.posAtDOM(box, 0)
               const $end = view.state.doc.resolve(Math.max(0, pos - 1))
               view.dispatch(view.state.tr.setSelection(TextSelection.near($end, -1)))
               view.focus()
+              return true
+            },
+            // 编辑模式下双击图也放大（单击仍是进代码编辑）
+            dblclick(view, event) {
+              const box = event.target.closest?.('.mermaid-view')
+              if (!box || !view.editable) return false
+              event.preventDefault()
+              openViewer(box)
               return true
             },
           },

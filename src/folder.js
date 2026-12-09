@@ -18,9 +18,10 @@ export const dirOfPath = (p) => (p ? p.replace(/[\\/][^\\/]*$/, '') : null)
 // p 是否在文件夹 root 之内（含 root 本身）
 export const isWithin = (p, root) => !!p && !!root && (norm(p) === norm(root) || norm(p).startsWith(norm(root) + '\\'))
 
-export function createFolderNav({ api, listEl, footEl, pagerEl, searchBar, getCurrent, onOpen, onOpenFolder, onListed, getIndex, isEditing, onTurn, onEditIndex, onMissing, onNew, onNewInFolder, onNewNext, onRename, onSearchOpen }) {
+export function createFolderNav({ api, listEl, footEl, pagerEl, searchBar, getCurrent, onOpen, onOpenFolder, onListed, getIndex, isEditing, onTurn, onEditIndex, onMissing, onNew, onNewInFolder, onNewNext, onRename, onDelete, onSearchOpen }) {
   // dir：树的根；files：树里全部文章（按树的顺序）；tree：根下的条目
-  const nav = { dir: null, name: '', files: [], tree: [], truncated: false }
+  // prevFiles：本次刷新前的文章列表，当前篇被删除后用它找「下一篇」（PRD §3.6 v0.16）
+  const nav = { dir: null, name: '', files: [], prevFiles: [], tree: [], truncated: false }
   const expanded = new Set() // 手动展开的文件夹（本次运行期间保持）
   const collapsed = new Set() // 手动收起的文件夹（即使当前文章在里面也保持收起）
   let seq = 0
@@ -156,6 +157,7 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, searchBar, getCu
     if (!dir) {
       nav.dir = null
       nav.files = []
+      nav.prevFiles = []
       nav.tree = []
       resetSearch()
       api.watchFolder(null)
@@ -180,9 +182,11 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, searchBar, getCu
       scrollMode = scroll || 'current' // 打开文件夹时用 'top'：不跟着上次读到的那篇滚到列表最下面
       resetSearch() // 换文件夹时清空搜索（§4.11 v1.11）
     } // 同一文件夹的自动刷新（文件增删）：保持用户当前滚动位置
+    const before = nav.files
     nav.dir = res.dir
     nav.name = res.name
     nav.tree = res.tree || []
+    nav.prevFiles = changed ? [] : before
     nav.files = res.all || res.files || []
     nav.truncated = !!res.truncated
     api.watchFolder(res.dir)
@@ -339,6 +343,7 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, searchBar, getCu
     for (const item of Array.isArray(items) ? items : [items]) {
       const b = document.createElement('button')
       b.type = 'button'
+      if (item.danger) b.className = 'danger'
       b.textContent = item.label
       b.onclick = () => {
         closeFileMenu()
@@ -366,6 +371,11 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, searchBar, getCu
           renaming = p
           render()
         },
+      },
+      {
+        label: '删除…',
+        danger: true,
+        run: () => onDelete?.(p), // 移到回收站，删除前确认（PRD §3.6 v0.16）
       },
     ])
   }

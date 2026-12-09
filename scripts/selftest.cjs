@@ -26,6 +26,12 @@ shell.openExternal = async (url) => {
 fake.shown = []
 fake.opened = []
 shell.showItemInFolder = (p) => fake.shown.push(p)
+// 删除文件只记录 + 真删，不往用户回收站里堆测试文件
+fake.trashed = []
+shell.trashItem = async (p) => {
+  fake.trashed.push(p)
+  fs.rmSync(p, { force: true })
+}
 shell.openPath = async (p) => {
   fake.opened.push(p)
   return ''
@@ -2749,11 +2755,41 @@ app.on('browser-window-created', (_e, win) => {
       })
       fs.rmSync(P('附录.md'))
       const tDel = await waitFor(async () => !(await listNames()).some((n) => n.name === '附录.md'))
-      await wait(300)
+      // 删的是最后一篇：自动翻回上一篇（AC-N12、AC-N51）
+      const tBack = await waitFor(async () => sameP((await cur()).path, P('11-第十一章.md')))
+      await wait(200)
       const n12 = await cur()
-      const kept = await js(`return T.md().includes('没有编号的文章排在最后')`)
-      check('AC-N12', '新增、重命名、删除篇目后 2 秒内自动刷新；当前篇被删除时内容保留并标为未保存',
-        tAdd >= 0 && tAdd <= 2000 && tRen >= 0 && tRen <= 2000 && tDel >= 0 && tDel <= 2000 && n12.dirty && kept, { 新增ms: tAdd, 改名ms: tRen, 删除ms: tDel, dirty: n12.dirty, kept })
+      check('AC-N12', '新增、重命名、删除篇目后 2 秒内自动刷新；当前篇被删除时自动接续上一篇',
+        tAdd >= 0 && tAdd <= 2000 && tRen >= 0 && tRen <= 2000 && tDel >= 0 && tDel <= 2000 && tBack >= 0 && !n12.dirty,
+        { 新增ms: tAdd, 改名ms: tRen, 删除ms: tDel, 接续ms: tBack, dirty: n12.dirty })
+      fake.boxAnswer = 1
+
+      // AC-N51 删除当前篇后自动接续：优先下一篇，最后一篇接上一篇；有未保存修改也接续；软件内删除移到回收站
+      const delDir = path.join(tmpDir, '删除接续')
+      fs.mkdirSync(delDir, { recursive: true })
+      for (const n of ['01-甲.md', '02-乙.md', '03-丙.md', '04-丁.md', '05-戊.md']) fs.writeFileSync(path.join(delDir, n), `# ${n}\n\n正文\n`, 'utf8')
+      await js(`await window.__test.openFolder(${JSON.stringify(delDir)}); await T.sleep(300); return true`)
+      await js(`await window.__test.gotoFile(${JSON.stringify(path.join(delDir, '02-乙.md'))}); await T.sleep(300); return true`)
+      fs.rmSync(path.join(delDir, '02-乙.md'))
+      const tNext = await waitFor(async () => sameP((await cur()).path, path.join(delDir, '03-丙.md')))
+      const n51a = await cur()
+      // 有未保存修改 + 最后一篇：仍然翻回上一篇，且不弹「保存 / 不保存」
+      const boxBefore = fake.box.length
+      await js(`await window.__test.gotoFile(${JSON.stringify(path.join(delDir, '05-戊.md'))}); await T.sleep(300); window.__test.state.dirty = true; return true`)
+      fs.rmSync(path.join(delDir, '05-戊.md'))
+      const tPrev = await waitFor(async () => sameP((await cur()).path, path.join(delDir, '04-丁.md')))
+      const n51b = await cur()
+      // 软件内删除（侧栏右键 / 顶栏菜单同一个函数）：确认后移到回收站，当前篇删除后同样接续
+      await js(`await window.__test.gotoFile(${JSON.stringify(path.join(delDir, '03-丙.md'))}); await T.sleep(300); return true`)
+      await js(`window.__delP = window.__test.deleteFile(${JSON.stringify(path.join(delDir, '03-丙.md'))}); return true`)
+      await js(`document.querySelector('.ask-modal .btn.primary').click(); return true`)
+      await js(`await window.__delP; return true`)
+      const tApp = await waitFor(async () => sameP((await cur()).path, path.join(delDir, '04-丁.md')))
+      check('AC-N51', '删除当前篇后自动接续：优先下一篇，最后一篇接上一篇；有未保存修改也接续；软件内删除移到回收站',
+        tNext >= 0 && tNext <= 2000 && !n51a.dirty && tPrev >= 0 && tPrev <= 2000 && !n51b.dirty &&
+          boxBefore === fake.box.length && tApp >= 0 && tApp <= 2000 &&
+          fake.trashed.some((p) => sameP(p, path.join(delDir, '03-丙.md'))),
+        { 下一篇ms: tNext, 未保存dirty: n51b.dirty, 保存询问: fake.box.length - boxBefore, 软件内ms: tApp, 回收站: fake.trashed })
       fake.boxAnswer = 1
 
       // AC-N17 50 篇的文件夹：列出和跳转耗时
@@ -3016,6 +3052,58 @@ app.on('browser-window-created', (_e, win) => {
       check('AC-G07', 'HTML 中的 <script>、onerror/onclick、javascript: 链接、style 属性都不生效', !g07.pwned && !g07.script && !g07.handlers && !g07.styled && !g07.jsLink && !g07.mask, g07)
       await toMode('edit')
 
+      // AC-U03 / AC-U04 HTML 块单击编辑（v0.3.2）
+      const u03 = {}
+      u03.open = await js(`
+        const b = [...document.querySelectorAll('.prose .html-block[data-kind="render"]')].find((x) => x.querySelector('table'))
+        if (!b) return { found: false }
+        b.click(); await T.sleep(300)
+        const m = document.querySelector('.modal'), ta = m?.querySelector('textarea')
+        return { found: true, modal: !!m, wide: m?.classList.contains('modal-wide') === true,
+          title: m?.querySelector('.modal-title')?.textContent, rows: ta?.getAttribute('rows'),
+          mono: ta ? getComputedStyle(ta).fontFamily : '', value: ta?.value || '' }`)
+      u03.saved = await js(`
+        const ta = document.querySelector('.modal textarea')
+        ta.value = ta.value.replace('开始', '起点')
+        document.querySelector('.modal .modal-actions .btn.primary').click()
+        await T.sleep(500)
+        return { closed: !document.querySelector('.modal'),
+          mdChanged: T.md().includes('<th scope="rowgroup" rowspan="2">起点</th>'),
+          rendered: [...document.querySelectorAll('.prose .html-render table th')].some((th) => th.textContent === '起点'),
+          dirty: T.dirty() }`)
+      u03.undo = await js(`T.e().commands.undo(); await T.sleep(600); return {
+        same: T.md().replace(/\\r\\n/g, '\\n').trim() === ${JSON.stringify(nl(ghSrc))}, dirty: T.dirty(),
+        rendered: [...document.querySelectorAll('.prose .html-render table th')].some((th) => th.textContent === '开始') }`)
+      check('AC-U03', '编辑模式单击完整 HTML 块弹出「编辑 HTML」多行弹窗；保存后原位重渲染、文件内容随之改变；撤销恢复原文',
+        u03.open.found && u03.open.modal && u03.open.wide && u03.open.title === '编辑 HTML' && u03.open.rows === '14' &&
+          /mono|Consolas|Cascadia/i.test(u03.open.mono) && /^<table/.test(u03.open.value.trim()) &&
+          u03.saved.closed && u03.saved.mdChanged && u03.saved.rendered && u03.saved.dirty &&
+          u03.undo.same && !u03.undo.dirty && u03.undo.rendered, u03)
+
+      const u04 = {}
+      u04.cancel = await js(`
+        const b = [...document.querySelectorAll('.prose .html-block[data-kind="render"]')].find((x) => x.querySelector('table'))
+        b.click(); await T.sleep(300)
+        const ta = document.querySelector('.modal textarea')
+        ta.value += '<!-- 取消测试 -->'
+        document.querySelector('.modal [data-act="cancel"]').click()
+        await T.sleep(300)
+        return { closed: !document.querySelector('.modal'),
+          same: T.md().replace(/\\r\\n/g, '\\n').trim() === ${JSON.stringify(nl(ghSrc))}, dirty: T.dirty() }`)
+      await toMode('read')
+      u04.read = await js(`
+        const b = [...document.querySelectorAll('.prose .html-block[data-kind="render"]')].find((x) => x.querySelector('table'))
+        b.click(); await T.sleep(300)
+        return { modal: !!document.querySelector('.modal'), mode: document.body.dataset.mode }`)
+      await toMode('edit')
+      u04.chip = await js(`
+        const c = document.querySelector('.prose .html-block[data-kind="chip"]')
+        c?.click(); await T.sleep(300)
+        return { clicked: !!c, modal: !!document.querySelector('.modal') }`)
+      check('AC-U04', 'HTML 编辑边界：取消不改文件；阅读模式单击不弹窗；注释/包裹标签（chip）单击不弹窗',
+        u04.cancel.closed && u04.cancel.same && !u04.cancel.dirty &&
+          !u04.read.modal && u04.read.mode === 'read' && u04.chip.clicked && !u04.chip.modal, u04)
+
       // AC-G08 格式栏底衬
       const g08 = await js(`
         const w = document.querySelector('.formatbar-wrap'); const b = getComputedStyle(w, '::before')
@@ -3121,6 +3209,73 @@ app.on('browser-window-created', (_e, win) => {
         w05.err.msg.startsWith('流程图有误：') && w05.err.state === 'error' && w05.preH > 0 && w05.errs === 0 && w05.boxes === 0 &&
           w05.fixed.svg && w05.fixed.same && !w05.fixed.dirty && w05.fixed.preH === 0,
         w05)
+
+      // AC-U05 / AC-U06 流程图放大查看（v0.3.2）
+      const u05 = {}
+      u05.editClick = await js(`
+        const v = document.querySelector('.mermaid-view'); v.scrollIntoView({ block: 'center' }); await T.sleep(250)
+        v.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
+        await T.sleep(300)
+        return { viewer: !!document.querySelector('.diagram-mask'),
+          editing: document.querySelector('.prose pre.mermaid-src').classList.contains('mermaid-editing') }`)
+      u05.editDbl = await js(`
+        document.querySelector('.mermaid-view').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+        await T.sleep(300)
+        const m = document.querySelector('.diagram-mask'), p = m?.querySelector('.diagram-panel')
+        return { viewer: !!m, panel: p ? [Math.round(p.getBoundingClientRect().width), Math.round(p.getBoundingClientRect().height)] : null,
+          vw: innerWidth, vh: innerHeight, svg: !!m?.querySelector('.diagram-stage svg'),
+          hint: m?.querySelector('.diagram-hint')?.textContent || '',
+          focused: document.activeElement?.classList.contains('diagram-close') === true, dirty: T.dirty() }`)
+      await key('Escape')
+      await wait(300)
+      u05.esc = await js(`return { closed: !document.querySelector('.diagram-mask') }`)
+      check('AC-U05', '编辑模式单击流程图不弹层（仍展开代码），双击弹出全屏浮层（92vw×82vh、有关闭按钮和操作提示）；Esc 关闭；不改文档',
+        !u05.editClick.viewer && u05.editClick.editing &&
+          u05.editDbl.viewer && Math.abs(u05.editDbl.panel[0] - u05.editDbl.vw * 0.92) <= 2 && Math.abs(u05.editDbl.panel[1] - u05.editDbl.vh * 0.82) <= 2 &&
+          u05.editDbl.svg && /滚轮缩放/.test(u05.editDbl.hint) && /拖动平移/.test(u05.editDbl.hint) && u05.editDbl.focused && !u05.editDbl.dirty &&
+          u05.esc.closed, u05)
+
+      // 阅读模式：单击打开；滚轮缩放 30%–400%；双击复位；拖动平移；关闭按钮
+      await toMode('read')
+      const u06 = {}
+      const rc = await js(`const v = document.querySelector('.mermaid-view'); v.scrollIntoView({ block: 'center' }); await T.sleep(300); const r = v.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }`)
+      ensureVisible()
+      win.webContents.sendInputEvent({ type: 'mouseDown', x: rc.x, y: rc.y, button: 'left', clickCount: 1 })
+      win.webContents.sendInputEvent({ type: 'mouseUp', x: rc.x, y: rc.y, button: 'left', clickCount: 1 })
+      await wait(400)
+      u06.open = await js(`return { viewer: !!document.querySelector('.diagram-mask'), body: document.body.dataset.mode }`)
+      const zoom = (n, dir) => js(`
+        const s = document.querySelector('.diagram-stage'), r = s.getBoundingClientRect()
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2
+        for (let i = 0; i < ${n}; i++) s.dispatchEvent(new WheelEvent('wheel', { deltaY: ${dir * -100}, clientX: cx, clientY: cy, bubbles: true, cancelable: true }))
+        await T.sleep(150)
+        const m = new DOMMatrixReadOnly(getComputedStyle(s.querySelector('svg')).transform)
+        return { a: +m.a.toFixed(3), e: Math.round(m.e), f: Math.round(m.f) }`)
+      u06.one = await zoom(1, 1)
+      u06.max = await zoom(40, 1)
+      u06.min = await zoom(60, -1)
+      u06.reset = await js(`
+        const s = document.querySelector('.diagram-stage')
+        s.querySelector('svg').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+        await T.sleep(150)
+        const m = new DOMMatrixReadOnly(getComputedStyle(s.querySelector('svg')).transform)
+        return { a: +m.a.toFixed(3), e: Math.round(m.e), f: Math.round(m.f) }`)
+      const dc = await js(`const s = document.querySelector('.diagram-stage'), r = s.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }`)
+      ensureVisible()
+      win.webContents.sendInputEvent({ type: 'mouseDown', x: dc.x, y: dc.y, button: 'left', clickCount: 1 })
+      win.webContents.sendInputEvent({ type: 'mouseMove', x: dc.x + 60, y: dc.y + 40, button: 'left' })
+      win.webContents.sendInputEvent({ type: 'mouseUp', x: dc.x + 60, y: dc.y + 40, button: 'left', clickCount: 1 })
+      await wait(300)
+      u06.drag = await js(`const m = new DOMMatrixReadOnly(getComputedStyle(document.querySelector('.diagram-stage svg')).transform); return { a: +m.a.toFixed(3), e: Math.round(m.e), f: Math.round(m.f) }`)
+      u06.close = await js(`document.querySelector('.diagram-close').click(); await T.sleep(250); return { closed: !document.querySelector('.diagram-mask') }`)
+      u06.doc = await js(`return { same: T.md() === ${JSON.stringify(wSrc)}, dirty: T.dirty() }`)
+      await toMode('edit')
+      check('AC-U06', '阅读模式单击流程图打开浮层；滚轮以指针为中心缩放（上限 400%、下限 30%）；双击复位；拖动平移；关闭按钮关闭；全程不改文档',
+        u06.open.viewer && u06.open.body === 'read' &&
+          Math.abs(u06.one.a - 1.1) < 0.01 && u06.max.a === 4 && u06.min.a === 0.3 &&
+          u06.reset.a === 1 && u06.reset.e === 0 && u06.reset.f === 0 &&
+          u06.drag.a === 1 && Math.abs(u06.drag.e - 60) <= 2 && Math.abs(u06.drag.f - 40) <= 2 &&
+          u06.close.closed && u06.doc.same && !u06.doc.dirty, u06)
 
       // AC-W06 安全：click 回调、javascript: 链接、onerror 都不生效
       const w06 = await js(`const v = [...document.querySelectorAll('.mermaid-view')][2]
@@ -3376,6 +3531,57 @@ app.on('browser-window-created', (_e, win) => {
         { f33a, f33b, f33c, f33d, f33e, noNumFiles, unnamedSaved })
       fake.boxAnswer = 2
       await js(`await window.__test.folderNav.setDir(null); await T.sleep(200); window.__test.loadDoc({}); await T.sleep(200); return true`)
+
+      // AC-U01 / AC-U02 窄窗口自动收起侧栏（v0.3.2）
+      const sideBounds = win.getBounds()
+      const sideState = () => js(`
+        const b = document.querySelector('.titlebar [data-cmd="outline"]')
+        return { hidden: document.body.classList.contains('no-outline'), active: b?.classList.contains('active') === true,
+          sidebarW: Math.round(document.querySelector('.sidebar').getBoundingClientRect().width),
+          pref: localStorage.getItem('outlineHidden'), w: innerWidth }`)
+      win.setSize(1180, 820)
+      await wait(600)
+      // 先确保侧栏可见（手动打开会把偏好记成 0）
+      await js(`if (document.body.classList.contains('no-outline')) { T.click('.titlebar [data-cmd="outline"]'); await T.sleep(350) } return true`)
+      const u01wide = await sideState()
+      win.setSize(900, 800)
+      await wait(600)
+      const u01narrow = await sideState()
+      win.setSize(1180, 820)
+      await wait(600)
+      const u01back = await sideState()
+      check('AC-U01', '窗口宽度小于 960px 时侧栏自动收起（按钮不亮、宽度归零），拉宽后自动恢复；自动收起不写入偏好',
+        !u01wide.hidden && u01wide.active && u01narrow.hidden && !u01narrow.active && u01narrow.sidebarW === 0 &&
+          u01narrow.pref === u01wide.pref && !u01back.hidden && u01back.active && u01back.sidebarW > 0,
+        { u01wide, u01narrow, u01back })
+
+      // 手动隐藏后拉宽不自动显示；窄窗口手动打开后不被再次收起
+      await js(`T.click('.titlebar [data-cmd="outline"]'); await T.sleep(350); return true`)
+      const u02hide = await sideState()
+      win.setSize(900, 800)
+      await wait(600)
+      const u02narrowHide = await sideState()
+      win.setSize(1180, 820)
+      await wait(600)
+      const u02wideHide = await sideState()
+      win.setSize(900, 800)
+      await wait(600)
+      await js(`T.click('.titlebar [data-cmd="outline"]'); await T.sleep(350); return true`)
+      const u02show = await sideState()
+      win.setSize(940, 800)
+      await wait(600)
+      const u02stay = await sideState()
+      win.setSize(1180, 820)
+      await wait(600)
+      const u02wideShow = await sideState()
+      win.setBounds(sideBounds)
+      await wait(600)
+      check('AC-U02', '手动选择优先：手动隐藏后拉宽不自动显示，窄窗口手动打开后不被自动收起；偏好始终记录最后一次手动选择',
+        u02hide.hidden && u02hide.pref === '1' &&
+          u02narrowHide.hidden && u02wideHide.hidden && u02wideHide.pref === '1' &&
+          !u02show.hidden && u02show.active && u02show.pref === '0' &&
+          !u02stay.hidden && !u02wideShow.hidden,
+        { u02hide, u02narrowHide, u02wideHide, u02show, u02stay, u02wideShow })
 
       // =================== 第三部分：保存与确认流程（模拟对话框） ===================
       const doc = () => js(`return { name: document.getElementById('docName').textContent, dirty: T.dirty(), md: T.md(), path: window.__test.state.path }`)

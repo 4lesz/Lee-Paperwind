@@ -142,15 +142,20 @@ export function toast(msg, kind = 'success') {
 // ---------------- 弹窗 Sheet（§4.7） ----------------
 export function askFields({ title, fields, extraButton }) {
   return new Promise((resolve) => {
+    const wide = fields.some((f) => f.multiline) // 多行字段（编辑 HTML）用更宽的弹窗，§4.7 v1.12
     const mask = document.createElement('div')
     mask.className = 'modal-mask'
     mask.innerHTML = `
-      <form class="modal" autocomplete="off">
+      <form class="modal${wide ? ' modal-wide' : ''}" autocomplete="off">
         <div class="modal-title">${escapeHtml(title)}</div>
         ${fields
           .map(
             (f, i) =>
-              `<label class="field"><span>${escapeHtml(f.label)}</span><input name="f${i}" placeholder="${escapeHtml(f.placeholder || '')}" /></label>`
+              `<label class="field"><span>${escapeHtml(f.label)}</span>${
+                f.multiline
+                  ? `<textarea name="f${i}" rows="${f.rows || 12}" spellcheck="false" placeholder="${escapeHtml(f.placeholder || '')}"></textarea>`
+                  : `<input name="f${i}" placeholder="${escapeHtml(f.placeholder || '')}" />`
+              }</label>`
           )
           .join('')}
         <div class="modal-actions">
@@ -161,7 +166,7 @@ export function askFields({ title, fields, extraButton }) {
         </div>
       </form>`
     const form = mask.querySelector('form')
-    const inputs = [...form.querySelectorAll('input')]
+    const inputs = [...form.querySelectorAll('input,textarea')]
     fields.forEach((f, i) => (inputs[i].value = f.value || ''))
     const close = (v) => {
       document.body.classList.remove('modal-open')
@@ -172,6 +177,13 @@ export function askFields({ title, fields, extraButton }) {
     form.addEventListener('submit', (e) => {
       e.preventDefault()
       close(inputs.map((i) => i.value.trim()))
+    })
+    // 多行字段里 Enter 是换行，Ctrl+Enter 才提交
+    form.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.target.tagName === 'TEXTAREA') {
+        e.preventDefault()
+        form.requestSubmit()
+      }
     })
     form.querySelector('[data-act=cancel]').onclick = () => close(null)
     if (extraButton) {
