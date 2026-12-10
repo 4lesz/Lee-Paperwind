@@ -128,10 +128,17 @@ const needsQuote = (s) =>
   !s || /^[\s'"[\]{}>|*&!%@`#,?:-]/.test(s) || /: |\s#|\s$/.test(s) || /^(true|false|yes|no|on|off|null|~)$/i.test(s)
 const yamlValue = (v) => (v === false ? 'false' : needsQuote(v) ? JSON.stringify(v) : v)
 
-// value：字符串（相对路径）= 指定；false = 不显示；undefined = 恢复默认顺序（删掉这一项）
+// value：字符串（相对路径）= 指定；{ link, text } = 指定并保留显示文字；false = 不显示；undefined = 恢复默认顺序（删掉这一项）
 // 返回新的属性区原文；属性区里已没有任何内容时返回 null（整个属性区删掉）
 export function setIndexInRaw(raw, key, value) {
-  const line = value === undefined ? null : `${key}: ${yamlValue(value)}`
+  const line =
+    value === undefined
+      ? null
+      : value && typeof value === 'object'
+        ? value.text
+          ? `${key}: { link: ${yamlValue(value.link)}, text: ${yamlValue(value.text)} }`
+          : `${key}: ${yamlValue(value.link)}`
+        : `${key}: ${yamlValue(value)}`
   if (!raw) return line ? `---\n${line}\n---` : null
   const lines = raw.split('\n')
   const body = lines.slice(1, -1)

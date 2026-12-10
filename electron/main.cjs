@@ -590,6 +590,78 @@ ipcMain.handle('delete-file', async (e, filePath) => {
   return { path: filePath }
 })
 
+// 移动文件 / 文件夹到另一个文件夹（PRD §3.6 v0.17）
+// 同名文件询问「取消 / 替换」，替换为永久删除；同名文件夹不合并、不覆盖，直接返回提示
+ipcMain.handle('move-path', async (e, { path: srcPath, dest } = {}) => {
+  if (!srcPath || !dest) return { error: true }
+  const from = path.resolve(srcPath)
+  const destDir = path.resolve(dest)
+  let srcStat
+  try {
+    srcStat = await fs.stat(from)
+  } catch {
+    return { error: 'missing' }
+  }
+  let destStat
+  try {
+    destStat = await fs.stat(destDir)
+  } catch {
+    return { error: 'missing' }
+  }
+  if (!destStat.isDirectory()) return { error: 'dest' }
+  if (sameFile(path.dirname(from), destDir) || sameFile(from, destDir)) return { error: 'same' }
+  const inside = (child, parent) => {
+    const rel = path.relative(parent, child)
+    return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel)
+  }
+  if (inside(destDir, from)) return { error: 'self' }
+  const target = path.join(destDir, path.basename(from))
+  if (sameFile(target, from)) return { error: 'same' }
+  let replaced = false
+  if (fsSync.existsSync(target)) {
+    if (srcStat.isDirectory()) return { error: 'exists-dir', target }
+    const r = await dialog.showMessageBox(winOf(e), {
+      type: 'warning',
+      title: '替换文件',
+      message: `目标文件夹里已经有「${path.basename(target)}」`,
+      detail: '替换会永久删除目标文件夹里的同名文件，无法撤销。',
+      buttons: ['取消', '替换'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    })
+    if (r.response !== 1) return { canceled: true }
+    try {
+      await fs.rm(target, { force: true })
+      replaced = true
+    } catch (err) {
+      await showError(winOf(e), `无法替换「${path.basename(target)}」`, err)
+      return { error: true }
+    }
+  }
+  try {
+    try {
+      await fs.rename(from, target)
+    } catch (err) {
+      if (err.code !== 'EXDEV') throw err
+      // 跨盘移动：复制后再删原位置
+      await fs.cp(from, target, { recursive: srcStat.isDirectory() })
+      await fs.rm(from, { recursive: srcStat.isDirectory(), force: true })
+    }
+  } catch (err) {
+    await showError(winOf(e), `无法移动到“${path.basename(destDir)}”`, err)
+    return { error: true }
+  }
+  // 别的窗口里开着被移动的文件时，路径跟着换到新位置
+  for (const [id, st] of winState) {
+    if (!st.path) continue
+    const rel = path.relative(from, path.resolve(st.path))
+    if (rel.startsWith('..') || path.isAbsolute(rel)) continue
+    winState.set(id, { ...st, path: rel ? path.join(target, rel) : target })
+  }
+  return { path: target, name: path.basename(target), dest: destDir, isDir: srcStat.isDirectory(), replaced }
+})
+
 ipcMain.handle('pick-image', async (e) => {
   const { canceled, filePaths } = await dialog.showOpenDialog(winOf(e), {
     title: '选择图片',

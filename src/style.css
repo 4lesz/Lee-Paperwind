@@ -1911,6 +1911,21 @@ body[data-side='outline'] #outlinePanel {
   background: var(--accent-fill);
   font-weight: 600;
 }
+/* 篇目树拖动移动（PRD §3.6 v0.17） */
+.file-item.dragging,
+.folder-item.dragging {
+  opacity: 0.45;
+}
+.file-item.drop-target,
+.folder-item.drop-target {
+  background: var(--accent-fill);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.file-item.drop-blocked,
+.folder-item.drop-blocked {
+  background: var(--fill);
+  box-shadow: inset 0 0 0 1px var(--danger);
+}
 .file-prefix {
   flex-shrink: 0;
   color: var(--text-tertiary);

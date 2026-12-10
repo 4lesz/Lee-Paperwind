@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('api', {
   saveFile: (opts) => ipcRenderer.invoke('save-file', opts),
   renameFile: (opts) => ipcRenderer.invoke('rename-file', opts),
   deleteFile: (p) => ipcRenderer.invoke('delete-file', p),
+  movePath: (opts) => ipcRenderer.invoke('move-path', opts),
   pickImage: () => ipcRenderer.invoke('pick-image'),
   saveImage: (opts) => ipcRenderer.invoke('save-image', opts),
   confirmDiscard: () => ipcRenderer.invoke('confirm-discard'),

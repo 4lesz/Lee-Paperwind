@@ -707,6 +707,237 @@ async function deleteFile(p) {
   return true
 }
 
+// ---------------- 拖动移动文件 / 文件夹（PRD §3.6 v0.17） ----------------
+const fileBase = (p) => String(p || '').split(/[\\/]/).pop() || ''
+const moveCollator = new Intl.Collator('zh-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' })
+const trimSlash = (p) => String(p || '').replace(/[\\/]+$/, '')
+// 移动后的新路径：被移动的条目本身，以及（移动文件夹时）它里面的文章
+const pathAfterMove = (p, src, to, isDir) => {
+  if (sameFile(p, src)) return to
+  if (isDir && isWithin(p, src)) return to + trimSlash(p).slice(trimSlash(src).length)
+  return p
+}
+const filesInDir = (all, dir) => all.filter((p) => sameFile(dirOfPath(p), dir)).sort((a, b) => moveCollator.compare(fileBase(a), fileBase(b)))
+function neighborOf(list, p) {
+  const i = list.findIndex((x) => sameFile(x, p))
+  return { prev: i > 0 ? list[i - 1] : null, next: i >= 0 && i < list.length - 1 ? list[i + 1] : null }
+}
+
+// 正文里的相对链接 / 图片：目标被移动或本文自己换了位置时，改写成新的相对路径
+const LOCAL_LINK_RE = /(!?\[[^\]]*\]\()([^)\n]*)(\))/g
+function rewriteLocalLinks(text, oldPath, newPath, mapPath) {
+  if (!text || !/(\[[^\]]*\]\()/.test(text)) return text
+  let inFence = false
+  return text
+    .split('\n')
+    .map((line) => {
+      if (/^\s*(```|~~~)/.test(line)) {
+        inFence = !inFence
+        return line
+      }
+      if (inFence) return line
+      return line.replace(LOCAL_LINK_RE, (all, open, inner, close) => {
+        const m = /^(\s*)(<[^>]*>|\S+)([\s\S]*)$/.exec(inner)
+        if (!m) return all
+        const [, lead, raw, rest] = m
+        const angle = raw.startsWith('<') && raw.endsWith('>')
+        const dest = angle ? raw.slice(1, -1) : raw
+        let file = dest
+        let hash = ''
+        const hi = file.indexOf('#')
+        if (hi >= 0) {
+          hash = file.slice(hi)
+          file = file.slice(0, hi)
+        }
+        if (!file || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(file) || file.startsWith('//') || file.startsWith('/') || isAbsPath(file)) return all
+        let decoded = file
+        try {
+          decoded = decodeURI(file)
+        } catch {}
+        const resolved = joinPath(dirOf(oldPath) || '', decoded)
+        const next = relLink(newPath, mapPath(resolved))
+        if (next.toLowerCase() === dest.replace(/\\/g, '/').toLowerCase()) return all
+        const shown = angle ? `<${next}>` : next.replace(/ /g, '%20')
+        return `${open}${lead}${shown}${rest}${close}`
+      })
+    })
+    .join('\n')
+}
+
+// 移动前把要改写的文章都读出来算好，移动后再写回（移动后旧路径就没了）
+async function planMove({ src, destDir, isDir }) {
+  const listing = await api.listFolder(folderNav.nav.dir)
+  // listFolder 的 all 是 { path, name }，这里统一成路径字符串
+  const all = (((listing && listing.all) || [])).map((p) => (typeof p === 'string' ? p : p.path)).filter((p) => NOTE_RE.test(p))
+  const to = joinPath(destDir, fileBase(src))
+  const mapPath = (p) => pathAfterMove(p, src, to, isDir)
+  const isMoved = (p) => sameFile(p, src) || (isDir && isWithin(p, src))
+  const texts = new Map()
+  await Promise.all(
+    all.map(async (p) => {
+      let text = null
+      if (sameFile(p, state.path)) text = state.dirty ? currentMarkdown() : state.savedMd || currentMarkdown()
+      else {
+        const doc = await api.readFile(p)
+        if (doc && !doc.error) text = doc.content
+      }
+      if (text != null) texts.set(p, text)
+    })
+  )
+  const final = new Map(texts)
+  // 同名替换时，目标里的旧文件会被删掉：不参与排序，也不在移动后写回
+  const newSibs = isDir ? null : filesInDir([...all.filter((p) => !sameFile(p, src) && !sameFile(p, to)), to], destDir)
+  const newNbr = isDir ? null : neighborOf(newSibs, to)
+  for (const p of all) {
+    const text = texts.get(p)
+    if (text == null) continue
+    const np = mapPath(p)
+    let out = rewriteLocalLinks(text, p, np, mapPath)
+    const idx = parseIndex(splitFrontMatter(out).raw)
+    for (const side of ['prev', 'next']) {
+      const cur = idx[side]
+      const target = entryPath(p, cur)
+      if (isMoved(p)) {
+        if (!isDir) {
+          // 被移动的篇目：前后两篇改成目标文件夹里按文件名排序的相邻篇
+          const nb = newNbr[side]
+          if (nb) out = setIndexInText(out, side, { link: relLink(np, nb), text: cur?.text || '' })
+          else if (cur) out = setIndexInText(out, side, undefined)
+        } else if (cur && !cur.hide && target) {
+          // 文件夹移动：已有的显式指向按新位置重算
+          const link = relLink(np, mapPath(target))
+          if (link !== cur.link.split('#')[0]) {
+            const hash = cur.link.includes('#') ? cur.link.slice(cur.link.indexOf('#')) : ''
+            out = setIndexInText(out, side, { link: link + hash, text: cur.text })
+          }
+        }
+      } else if (target && isMoved(target)) {
+        // 别的文章指向被移动的篇目：阅读链跳过它，接到它原来的下一篇 / 上一篇
+        const nb = neighborOf(filesInDir(all, dirOfPath(target)), target)[side]
+        // 邻居恰好是这篇自己时不写回（否则会变成指向自己）
+        const value = nb && !isMoved(nb) && !sameFile(nb, p) ? { link: relLink(p, nb), text: cur.text } : undefined
+        out = setIndexInText(out, side, value)
+      }
+    }
+    final.set(p, out)
+  }
+  // 单文件移动：目标文件夹里的相邻篇反向指回来（只补空的或原本就指向它的）
+  if (!isDir && newNbr) {
+    for (const side of ['prev', 'next']) {
+      const nb = newNbr[side]
+      if (!nb || isMoved(nb)) continue
+      const text = final.get(nb)
+      if (text == null) continue
+      const opp = OPP[side]
+      const cur = parseIndex(splitFrontMatter(text).raw)[opp]
+      const curPath = entryPath(nb, cur)
+      if (!cur || (curPath && sameFile(curPath, src))) {
+        final.set(nb, setIndexInText(text, opp, { link: relLink(nb, to), text: cur?.text || '' }))
+      }
+    }
+  }
+  return { all, to, mapPath, texts, final }
+}
+
+async function moveEntry(src, destDir) {
+  if (!src || !destDir) return false
+  const st = await api.statPath(src)
+  if (!st || !st.exists) {
+    toast('找不到要移动的条目')
+    return false
+  }
+  if (isWithin(destDir, src)) {
+    toast('不能移到它自己或它自己的子文件夹里', 'info')
+    return false
+  }
+  if (sameFile(dirOfPath(src), destDir)) {
+    toast('已经在这个文件夹里了', 'info')
+    return false
+  }
+  const isDir = st.isDir
+  const destName = sameFile(destDir, folderNav.nav.dir) ? folderNav.nav.name : fileBase(destDir)
+  const plan = await planMove({ src, destDir, isDir })
+  const res = await api.movePath({ path: src, dest: destDir })
+  if (!res || res.error || res.canceled) {
+    if (res?.error === 'exists-dir') toast('目标文件夹里已经有同名文件夹', 'info')
+    else if (res?.error === 'same') toast('已经在这个文件夹里了', 'info')
+    else if (res?.error === 'self') toast('不能移到它自己或它自己的子文件夹里', 'info')
+    else if (res?.error === 'dest') toast('不能移到这个位置', 'info')
+    else if (res && !res.canceled) toast('移动失败')
+    return false
+  }
+  const to = res.path
+  const mapPath = (p) => pathAfterMove(p, src, to, isDir)
+  const curOld = state.path
+  const curMoved = !!curOld && (sameFile(curOld, src) || (isDir && isWithin(curOld, src)))
+  const curBefore = curOld ? plan.texts.get(curOld) : null
+  const curAfter = curMoved && curOld ? plan.final.get(curOld) : null
+  // 其余文章：把改过的引用写回（被移动的写到新位置）
+  for (const [oldPath, text] of plan.final) {
+    if (curOld && sameFile(oldPath, curOld)) continue
+    if (sameFile(oldPath, to)) continue // 被替换掉的目标文件不用写回
+    if (text === plan.texts.get(oldPath)) continue
+    await api.saveFile({ path: mapPath(oldPath), content: text, saveAs: false })
+  }
+  if (curMoved) {
+    const wasDirty = state.dirty
+    const newPath = mapPath(curOld)
+    state.path = newPath
+    state.name = fileBase(newPath)
+    setDocDir(dirOf(newPath))
+    try {
+      const mem = await api.memoryGet('files', curOld)
+      if (mem) api.memorySet('files', newPath, mem)
+    } catch {}
+    const changed = curAfter != null && curAfter !== curBefore
+    if (changed) {
+      if (state.mode === 'source') sourceEl.value = curAfter
+      editor.chain().command(({ tr }) => {
+        tr.setMeta('addToHistory', false)
+        return true
+      }).setContent(curAfter, false).run()
+      refreshIndex()
+    }
+    if (wasDirty) {
+      state.dirty = true
+      api.clearDraft('draft:' + curOld)
+      api.saveDraft(draftKey(), currentMarkdown())
+    } else {
+      state.savedMd = editor.storage.markdown.getMarkdown()
+      state.dirty = false
+      if (changed) await api.saveFile({ path: newPath, content: curAfter, saveAs: false })
+    }
+    reportState()
+    updateOutline()
+    updateStats(currentMarkdown())
+    rememberFolder(newPath, state.mode)
+  } else if (curOld && plan.final.has(curOld)) {
+    // 当前篇没被移动，但它的引用跟着变了
+    const after = plan.final.get(curOld)
+    if (after != null && after !== curBefore) {
+      const wasDirty = state.dirty
+      if (state.mode === 'source') sourceEl.value = after
+      editor.chain().command(({ tr }) => {
+        tr.setMeta('addToHistory', false)
+        return true
+      }).setContent(after, false).run()
+      refreshIndex()
+      if (wasDirty) {
+        state.dirty = true
+        api.saveDraft(draftKey(), currentMarkdown())
+      } else {
+        state.savedMd = editor.storage.markdown.getMarkdown()
+        await api.saveFile({ path: curOld, content: after, saveAs: false })
+      }
+      reportState()
+    }
+  }
+  folderNav.refresh()
+  if (state.path) folderNav.reveal(state.path)
+  toast(`已移动到「${destName}」`)
+  return true
+}
+
 async function newDoc(dir = null) {
   if (!(await okToDiscard())) return
   // 新建是开始写：当前在阅读 / 源码模式时回到编辑模式，否则新文档只读、直接打字没反应（2026-12-03 试用反馈）
@@ -949,6 +1180,7 @@ const folderNav = createFolderNav({
   onNewNext: () => newNextDoc(), // 最后一篇的「＋ 新建下一篇」（§4.13 v1.10）
   onRename: (p, v) => renamePath(p, v), // 篇目树右键重命名（§3.1 v0.10）
   onDelete: (p) => deleteFile(p), // 篇目树右键删除，移到回收站（§3.6 v0.16）
+  onMove: (src, dest) => moveEntry(src, dest), // 篇目树拖动移动文件 / 文件夹（§3.6 v0.17）
   // 点篇目搜索结果：打开该篇（含未保存询问），再用正文查找条定位到第一处（§4.11 v1.11）
   onSearchOpen: async (p, q) => {
     const ok = await gotoFile(p)
@@ -1570,4 +1802,4 @@ syncThemeIcon()
 document.body.dataset.mode = 'edit'
 loadDoc({})
 // 自测脚本使用的调试入口
-window.__test = { loadDoc, newDoc, newNextDoc, nextPrefixOf, prefixedName, buildExportHtml, state, gotoFile, openFolder, folderNav, handleLink, pageTurn, linkBurst, jumpFx, editIndex, applyIndex, goSide, relLink, joinPath, save, find, deleteFile }
+window.__test = { loadDoc, newDoc, newNextDoc, nextPrefixOf, prefixedName, buildExportHtml, state, gotoFile, openFolder, folderNav, handleLink, pageTurn, linkBurst, jumpFx, editIndex, applyIndex, goSide, relLink, joinPath, save, find, deleteFile, moveEntry }

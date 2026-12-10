@@ -18,13 +18,79 @@ export const dirOfPath = (p) => (p ? p.replace(/[\\/][^\\/]*$/, '') : null)
 // p 是否在文件夹 root 之内（含 root 本身）
 export const isWithin = (p, root) => !!p && !!root && (norm(p) === norm(root) || norm(p).startsWith(norm(root) + '\\'))
 
-export function createFolderNav({ api, listEl, footEl, pagerEl, searchBar, getCurrent, onOpen, onOpenFolder, onListed, getIndex, isEditing, onTurn, onEditIndex, onMissing, onNew, onNewInFolder, onNewNext, onRename, onDelete, onSearchOpen }) {
+export function createFolderNav({ api, listEl, footEl, pagerEl, searchBar, getCurrent, onOpen, onOpenFolder, onListed, getIndex, isEditing, onTurn, onEditIndex, onMissing, onNew, onNewInFolder, onNewNext, onRename, onDelete, onSearchOpen, onMove }) {
   // dir：树的根；files：树里全部文章（按树的顺序）；tree：根下的条目
   // prevFiles：本次刷新前的文章列表，当前篇被删除后用它找「下一篇」（PRD §3.6 v0.16）
   const nav = { dir: null, name: '', files: [], prevFiles: [], tree: [], truncated: false }
   const expanded = new Set() // 手动展开的文件夹（本次运行期间保持）
   const collapsed = new Set() // 手动收起的文件夹（即使当前文章在里面也保持收起）
   let seq = 0
+
+  // ---- 拖动移动（PRD §3.6 v0.17）----
+  // 拖到文件夹上 = 移入该文件夹；拖到文章上 = 移到该文章所在的文件夹
+  let dragPath = null
+  let dragKind = null
+  function dragDest(c) {
+    return c.type === 'dir' ? c.path : dirOfPath(c.path)
+  }
+  function canDrop(c) {
+    if (!dragPath || !c) return false
+    const dest = dragDest(c)
+    if (sameFile(dragPath, c.path)) return false // 拖到自己身上
+    if (dragKind === 'dir' && isWithin(dest, dragPath)) return false // 自己或自己的子文件夹
+    if (sameFile(dirOfPath(dragPath), dest)) return false // 已经在同一个文件夹里
+    return true
+  }
+  function clearDrop() {
+    for (const el of listEl.querySelectorAll('.drop-target, .drop-blocked')) el.classList.remove('drop-target', 'drop-blocked')
+  }
+  function endDrag() {
+    dragPath = null
+    dragKind = null
+    clearDrop()
+    listEl.querySelectorAll('.dragging').forEach((el) => el.classList.remove('dragging'))
+  }
+  function startDrag(e, c, li) {
+    dragPath = c.path
+    dragKind = c.type
+    li.classList.add('dragging')
+    try {
+      e.dataTransfer.effectAllowed = 'move'
+      e.dataTransfer.setData('text/plain', c.path)
+    } catch {}
+  }
+  function dragOver(e, c, li) {
+    if (!dragPath) return
+    e.preventDefault() // 允许放下；无效目标也接住，由主程序给出原因提示
+    e.stopPropagation()
+    const ok = canDrop(c)
+    if (e.dataTransfer) e.dataTransfer.dropEffect = ok ? 'move' : 'none'
+    if (!li.classList.contains(ok ? 'drop-target' : 'drop-blocked')) {
+      clearDrop()
+      li.classList.add(ok ? 'drop-target' : 'drop-blocked')
+    }
+  }
+  function dragLeave(e, li) {
+    if (li.contains(e.relatedTarget)) return
+    li.classList.remove('drop-target', 'drop-blocked')
+  }
+  function dropOn(e, c) {
+    if (!dragPath) return
+    e.preventDefault()
+    e.stopPropagation()
+    const src = dragPath
+    const kind = dragKind
+    endDrag()
+    onMove?.(src, dragDest(c), kind)
+  }
+  function bindDrag(li, c) {
+    li.draggable = true
+    li.addEventListener('dragstart', (e) => startDrag(e, c, li))
+    li.addEventListener('dragend', endDrag)
+    li.addEventListener('dragover', (e) => dragOver(e, c, li))
+    li.addEventListener('dragleave', (e) => dragLeave(e, li))
+    li.addEventListener('drop', (e) => dropOn(e, c))
+  }
 
   // ---- 篇目搜索（PRD §3.6 v0.14，设计规范 §4.11 v1.11）----
   const searchInput = searchBar?.input || null
@@ -283,6 +349,7 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, searchBar, getCu
             li.className = 'folder-item' + (open ? ' open' : '')
             li.setAttribute('aria-expanded', open ? 'true' : 'false')
             li.innerHTML = `<span class="folder-chev">${icons.chevron}</span>${label}`
+            bindDrag(li, c)
             li.onclick = () => toggle(c.path, cur.path)
             li.oncontextmenu = (e) => {
               e.preventDefault()
@@ -294,6 +361,7 @@ export function createFolderNav({ api, listEl, footEl, pagerEl, searchBar, getCu
             const current = sameFile(c.path, cur.path)
             li.className = 'file-item' + (current ? ' current' : '')
             li.innerHTML = `${label}${current && cur.dirty ? '<span class="file-dot"></span>' : ''}`
+            bindDrag(li, c)
             li.onclick = () => !current && onOpen(c.path)
             li.oncontextmenu = (e) => {
               e.preventDefault()

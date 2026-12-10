@@ -3532,6 +3532,181 @@ app.on('browser-window-created', (_e, win) => {
       fake.boxAnswer = 2
       await js(`await window.__test.folderNav.setDir(null); await T.sleep(200); window.__test.loadDoc({}); await T.sleep(200); return true`)
 
+      // =================== v0.3.2：篇目树拖动移动（AC-F34–F40） ===================
+      const mvDir = path.join(tmpDir, '拖动移动')
+      const M = (n) => path.join(mvDir, n)
+      fs.rmSync(mvDir, { recursive: true, force: true })
+      fs.mkdirSync(path.join(mvDir, '子', '孙'), { recursive: true })
+      fs.mkdirSync(path.join(mvDir, '目标'), { recursive: true })
+      fs.mkdirSync(path.join(mvDir, '已占用'), { recursive: true })
+      fs.mkdirSync(path.join(mvDir, '目标', '已占用'), { recursive: true })
+      fs.writeFileSync(M('01-甲.md'), '---\nnext: 02-乙.md\n---\n\n# 甲\n\n[去子篇](子/01-子甲.md)\n\n![图](img/a.png)\n', 'utf8')
+      fs.writeFileSync(M('02-乙.md'), '---\nprev: 01-甲.md\n---\n\n# 乙\n\n正文\n', 'utf8')
+      fs.writeFileSync(M('03-丙.md'), '---\nnext: 02-乙.md\n---\n\n# 丙\n\n正文\n', 'utf8')
+      fs.writeFileSync(path.join(mvDir, '子', '01-子甲.md'), '---\nnext: ../02-乙.md\n---\n\n# 子甲\n\n[回甲](../01-甲.md)\n', 'utf8')
+      fs.writeFileSync(path.join(mvDir, '子', '孙', '01-孙.md'), '# 孙\n', 'utf8')
+      fs.writeFileSync(path.join(mvDir, '目标', '04-丁.md'), '# 丁\n\n正文\n', 'utf8')
+      fs.writeFileSync(path.join(mvDir, '目标', '05-戊.md'), '# 戊\n\n正文\n', 'utf8')
+      fs.writeFileSync(M('07-替换.md'), '# 根目录的替换\n', 'utf8')
+      fs.writeFileSync(path.join(mvDir, '目标', '07-替换.md'), '# 目标里的旧文件\n', 'utf8')
+      fs.writeFileSync(path.join(mvDir, '已占用', 'marker.md'), '# 根目录的已占用\n', 'utf8')
+      fs.writeFileSync(path.join(mvDir, '目标', '已占用', 'marker.md'), '# 目标里的已占用\n', 'utf8')
+      const mvToast = () => js(`return document.querySelector('.toast.show')?.textContent || null`)
+      // 合成拖动：dragstart → dragover（记下高亮）→ drop
+      const dragDrop = (srcPath, dstPath) => js(`
+        const dt = new DataTransfer()
+        const all = [...document.querySelectorAll('#filesList li')]
+        const src = all.find((li) => li.dataset.path === ${JSON.stringify(srcPath)})
+        const dst = all.find((li) => li.dataset.path === ${JSON.stringify(dstPath)})
+        if (!src || !dst) return { error: 'missing-item', src: !!src, dst: !!dst }
+        const fire = (type, el) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }))
+        fire('dragstart', src)
+        fire('dragover', dst)
+        const st = { dragging: src.classList.contains('dragging'), target: dst.classList.contains('drop-target'), blocked: dst.classList.contains('drop-blocked'), data: dt.getData('text/plain') }
+        fire('drop', dst)
+        await T.sleep(80)
+        return st`)
+      await toMode('edit')
+      await js(`await window.__test.openFolder(${JSON.stringify(mvDir)}); await T.sleep(600); await window.__test.gotoFile(${JSON.stringify(M('02-乙.md'))}); await T.sleep(600); return true`)
+      await js(`[...document.querySelectorAll('.folder-item')].find((li) => li.dataset.path === ${JSON.stringify(path.join(mvDir, '目标'))}).click(); await T.sleep(300); return true`)
+
+      // AC-F34 拖文件到文件夹：移入、篇目树刷新、toast
+      const jiaNew = path.join(mvDir, '目标', '01-甲.md')
+      const f34drag = await dragDrop(M('01-甲.md'), path.join(mvDir, '目标'))
+      const f34t = await waitFor(() => fs.existsSync(jiaNew) && !fs.existsSync(M('01-甲.md')))
+      const readIf = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '')
+      await waitFor(
+        () =>
+          /next:\s*04-丁\.md/.test(readIf(jiaNew)) &&
+          !/prev:/.test(readIf(M('02-乙.md'))) &&
+          /prev:\s*01-甲\.md/.test(readIf(path.join(mvDir, '目标', '04-丁.md'))) &&
+          readIf(path.join(mvDir, '子', '01-子甲.md')).includes('(../目标/01-甲.md)'),
+        4000
+      )
+      await wait(200)
+      const f34 = {
+        drag: f34drag, t: f34t, toast: await mvToast(),
+        tree: await js(`return [...document.querySelectorAll('#filesList li')].map((li) => li.dataset.path)`),
+      }
+      check('AC-F34', '拖文件到文件夹：移入该文件夹，篇目树立即刷新，底部提示「已移动到「目标」」',
+        f34drag.dragging && f34drag.target && !f34drag.blocked && f34drag.data === M('01-甲.md') &&
+          f34t >= 0 && f34t <= 2000 && (f34.toast || '').includes('已移动到「目标」') &&
+          f34.tree.some((p) => p && p.toLowerCase() === jiaNew.toLowerCase()) && !f34.tree.some((p) => p && p.toLowerCase() === M('01-甲.md').toLowerCase()),
+        f34)
+
+      // AC-F39 移动后的引用同步：翻页索引跳链、目标邻篇反向索引、正文相对链接 / 图片重写
+      const f39 = {
+        jia: fs.readFileSync(jiaNew, 'utf8'),
+        yi: fs.readFileSync(M('02-乙.md'), 'utf8'),
+        ding: fs.readFileSync(path.join(mvDir, '目标', '04-丁.md'), 'utf8'),
+        zijia: fs.readFileSync(path.join(mvDir, '子', '01-子甲.md'), 'utf8'),
+      }
+      check('AC-F39', '移动后的引用同步：其他篇指向它的翻页索引跳链（无相邻篇则删键）；被移动篇的翻页索引改为目标文件夹前后两篇并补邻篇反向索引；正文相对链接与图片按新位置重写',
+        /next:\s*04-丁\.md/.test(f39.jia) && !/prev:/.test(f39.jia) &&
+          f39.jia.includes('(../子/01-子甲.md)') && f39.jia.includes('(../img/a.png)') &&
+          !/prev:/.test(f39.yi) &&
+          /prev:\s*01-甲\.md/.test(f39.ding) &&
+          !/prev:/.test(f39.zijia) && f39.zijia.includes('(../目标/01-甲.md)'),
+        f39)
+
+      // AC-F35 拖到文章上：移到该文章所在的文件夹
+      const bingNew = path.join(mvDir, '目标', '03-丙.md')
+      const f35drag = await dragDrop(M('03-丙.md'), path.join(mvDir, '目标', '04-丁.md'))
+      const f35t = await waitFor(() => fs.existsSync(bingNew) && !fs.existsSync(M('03-丙.md')))
+      await waitFor(() => (fs.existsSync(bingNew) ? fs.readFileSync(bingNew, 'utf8') : '').includes('prev:'), 3000)
+      await wait(300)
+      const f35 = { drag: f35drag, t: f35t, toast: await mvToast(), md: fs.existsSync(bingNew) ? fs.readFileSync(bingNew, 'utf8') : '' }
+      check('AC-F35', '拖文件到文章上：移到该文章所在的文件夹，并按新文件夹重写前后两篇',
+        f35drag.target && !f35drag.blocked && f35t >= 0 && f35t <= 2000 && (f35.toast || '').includes('已移动到「目标」') &&
+          /prev:\s*01-甲\.md/.test(f35.md) && /next:\s*04-丁\.md/.test(f35.md),
+        f35)
+
+      // AC-F36 拒绝：同一个文件夹、拖到自己、拖进自己的子文件夹
+      const dingPath = path.join(mvDir, '目标', '04-丁.md')
+      const wuPath = path.join(mvDir, '目标', '05-戊.md')
+      const f36a = { drag: await dragDrop(dingPath, wuPath), t: 0, toast: null }
+      await wait(300)
+      f36a.toast = await mvToast()
+      await js(`[...document.querySelectorAll('.folder-item')].find((li) => li.dataset.path === ${JSON.stringify(path.join(mvDir, '子'))}).click(); await T.sleep(300); return true`)
+      const f36b = { drag: await dragDrop(path.join(mvDir, '子'), path.join(mvDir, '子', '孙')), toast: null }
+      await wait(300)
+      f36b.toast = await mvToast()
+      const f36c = { drag: await dragDrop(path.join(mvDir, '子'), path.join(mvDir, '子')), toast: null }
+      await wait(300)
+      f36c.toast = await mvToast()
+      check('AC-F36', '拒绝拖动：拖到当前所在文件夹、拖到自己、拖进自己的子文件夹都不移动并给出提示',
+        (f36a.toast || '').includes('已经在这个文件夹里了') &&
+          f36b.drag.blocked && !fs.existsSync(path.join(mvDir, '子', '孙', '子')) && (f36b.toast || '').includes('不能移到它自己') &&
+          f36c.drag.blocked && (f36c.toast || '').includes('不能移到它自己') && fs.existsSync(path.join(mvDir, '子', '01-子甲.md')),
+        { f36a, f36b, f36c })
+
+      // AC-F37 同名文件：取消保留两边；替换永久删除目标里的同名文件
+      const box0 = fake.box.length
+      fake.boxAnswer = 0
+      const f37drag = await dragDrop(M('07-替换.md'), path.join(mvDir, '目标'))
+      await wait(500)
+      const f37cancel = {
+        box: fake.box.length - box0, root: fs.existsSync(M('07-替换.md')),
+        target: fs.existsSync(path.join(mvDir, '目标', '07-替换.md')) && fs.readFileSync(path.join(mvDir, '目标', '07-替换.md'), 'utf8'),
+        toast: await mvToast(),
+      }
+      fake.boxAnswer = 1
+      await dragDrop(M('07-替换.md'), path.join(mvDir, '目标'))
+      const f37t = await waitFor(() => !fs.existsSync(M('07-替换.md')))
+      await wait(300)
+      const f37replace = {
+        t: f37t, root: fs.existsSync(M('07-替换.md')),
+        target: fs.existsSync(path.join(mvDir, '目标', '07-替换.md')) ? fs.readFileSync(path.join(mvDir, '目标', '07-替换.md'), 'utf8') : '',
+        toast: await mvToast(),
+      }
+      check('AC-F37', '同名文件：弹窗取消时不移动、两边都保留；选「替换」则永久删除目标里的同名文件并移入',
+        f37drag.target && f37cancel.box === 1 && f37cancel.root && f37cancel.target.includes('目标里的旧文件') && !(f37cancel.toast || '').includes('已移动到') &&
+          f37replace.t >= 0 && !f37replace.root && f37replace.target.includes('根目录的替换') && (f37replace.toast || '').includes('已移动到「目标」'),
+        { f37cancel, f37replace })
+
+      // AC-F38 同名文件夹：不替换、不合并，直接提示
+      const boxDir0 = fake.box.length
+      const f38drag = await dragDrop(path.join(mvDir, '已占用'), path.join(mvDir, '目标'))
+      const f38toastT = await waitFor(async () => ((await mvToast()) || '').includes('同名文件夹'))
+      const f38 = {
+        drag: f38drag, toastT: f38toastT, box: fake.box.length - boxDir0,
+        root: fs.existsSync(path.join(mvDir, '已占用', 'marker.md')),
+        target: fs.existsSync(path.join(mvDir, '目标', '已占用', 'marker.md')) && fs.readFileSync(path.join(mvDir, '目标', '已占用', 'marker.md'), 'utf8'),
+        merged: fs.existsSync(path.join(mvDir, '目标', '已占用', 'marker.md')) && fs.readdirSync(path.join(mvDir, '目标', '已占用')).length > 1,
+      }
+      check('AC-F38', '同名文件夹：不弹替换、不合并，直接提示「目标文件夹里已经有同名文件夹」',
+        f38drag.target && f38toastT >= 0 && f38.box === 0 && f38.root && f38.target.includes('目标里的已占用') && !f38.merged,
+        f38)
+
+      // AC-F40 当前篇被移动（含所在文件夹）：保持打开、路径与名称更新、未保存修改保留
+      fake.boxAnswer = 2
+      await js(`await window.__test.gotoFile(${JSON.stringify(wuPath)}); await T.sleep(500); return true`)
+      await js(`T.e().chain().focus('end').insertContent('未保存X').run(); await T.sleep(300); return true`)
+      await dragDrop(wuPath, path.join(mvDir, '已占用'))
+      const wuNew = path.join(mvDir, '已占用', '05-戊.md')
+      const f40t = await waitFor(() => fs.existsSync(wuNew) && !fs.existsSync(wuPath))
+      await wait(500)
+      const f40a = await js(`return { path: window.__test.state.path, name: document.getElementById('docName').textContent, dirty: T.dirty(), md: T.md() }`)
+      const draftNew = draftPathOf('draft:' + wuNew)
+      const f40draft = await waitFor(() => fs.existsSync(draftNew), 2500)
+      // 清掉脏标记，避免下一篇切换时弹出保存询问
+      await js(`window.__test.state.dirty = false; return true`)
+      const zijiaOld = path.join(mvDir, '子', '01-子甲.md')
+      const zijiaNew = path.join(mvDir, '目标', '子', '01-子甲.md')
+      await js(`await window.__test.gotoFile(${JSON.stringify(zijiaOld)}); await T.sleep(600); return true`)
+      await js(`T.e().chain().focus('end').insertContent('未保存Y').run(); await T.sleep(300); return true`)
+      await dragDrop(path.join(mvDir, '子'), path.join(mvDir, '目标'))
+      const f40t2 = await waitFor(() => fs.existsSync(zijiaNew) && !fs.existsSync(zijiaOld))
+      await wait(600)
+      const f40b = await js(`return { path: window.__test.state.path, name: document.getElementById('docName').textContent, dirty: T.dirty(), md: T.md() }`)
+      check('AC-F40', '当前篇（或其所在文件夹）被拖动后保持打开：路径、名称跟着更新，未保存修改保留（草稿迁到新路径）',
+        f40t >= 0 && f40t <= 2000 && sameP(f40a.path, wuNew) && f40a.name === '05-戊.md' && f40a.dirty && f40a.md.includes('未保存X') && f40draft >= 0 &&
+          f40t2 >= 0 && f40t2 <= 2000 && sameP(f40b.path, zijiaNew) && f40b.name === '01-子甲.md' && f40b.dirty &&
+          f40b.md.includes('未保存Y') && f40b.md.includes('next: ../../02-乙.md') && f40b.md.includes('(../01-甲.md)'),
+        { f40a, f40draft, f40t, f40b, f40t2, draft: draftNew })
+      fake.boxAnswer = 2
+      await js(`window.__test.state.dirty = false; await window.__test.folderNav.setDir(null); await T.sleep(200); window.__test.loadDoc({}); await T.sleep(200); return true`)
+
       // AC-U01 / AC-U02 窄窗口自动收起侧栏（v0.3.2）
       const sideBounds = win.getBounds()
       const sideState = () => js(`
