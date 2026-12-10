@@ -687,7 +687,7 @@ function nextAfterDeleted(p, list) {
 // 删的是当前篇时，篇目刷新后由 onListed 自动接续下一篇（没有就上一篇）
 async function deleteFile(p) {
   if (!p) return false
-  const name = splitName(String(p).split(/[\\/]/).pop() || '').title
+  const name = String(p).split(/[\\/]/).pop() || '' // 弹窗显示完整文件名（含编号与扩展名），避免同名篇目分不清
   const go = await askChoice({
     title: '删除文件',
     message: `将「${name}」移到回收站？可以在系统回收站里恢复。`,

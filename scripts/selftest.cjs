@@ -2792,6 +2792,65 @@ app.on('browser-window-created', (_e, win) => {
         { 下一篇ms: tNext, 未保存dirty: n51b.dirty, 保存询问: fake.box.length - boxBefore, 软件内ms: tApp, 回收站: fake.trashed })
       fake.boxAnswer = 1
 
+      // AC-N52 软件内删除篇目：两个入口、弹窗显示文件名、取消不动、删除移到回收站、删的不是当前篇只刷新
+      const n52dir = path.join(tmpDir, '软件内删除')
+      fs.mkdirSync(n52dir, { recursive: true })
+      for (const n of ['01-甲.md', '02-乙.md', '03-丙.md']) fs.writeFileSync(path.join(n52dir, n), `# ${n}\n\n正文\n`, 'utf8')
+      const n52cur = path.join(n52dir, '02-乙.md')
+      const n52del = path.join(n52dir, '01-甲.md')
+      await js(`await window.__test.openFolder(${JSON.stringify(n52dir)}); await T.sleep(300); await window.__test.gotoFile(${JSON.stringify(n52cur)}); await T.sleep(300); return true`)
+      // 篇目树右键：菜单里有「删除…」，点开后弹窗写明文件名
+      const n52menu = await js(`
+        const li = [...document.querySelectorAll('#filesList .file-item')].find((x) => x.dataset.path === ${JSON.stringify(n52del)})
+        li.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 240, clientY: 240 }))
+        await T.sleep(200)
+        return [...document.querySelectorAll('.files-menu button')].map((x) => x.textContent)`)
+      const trash0 = fake.trashed.length
+      const n52msg = await js(`
+        const b = [...document.querySelectorAll('.files-menu button')].find((x) => x.textContent === '删除…')
+        if (!b) return null
+        b.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+        if (document.body.contains(b)) b.click()
+        for (let i = 0; i < 20 && !document.querySelector('.ask-modal'); i++) await T.sleep(50)
+        return document.querySelector('.ask-modal .modal-message')?.textContent || null`)
+      await js(`[...document.querySelectorAll('.ask-modal .btn')].find((b) => b.textContent === '取消').click(); await T.sleep(300); return true`)
+      const n52cancel = { root: fs.existsSync(n52del), trash: fake.trashed.length - trash0 }
+      // 标题栏「⋯」菜单里有「删除这篇…」，点开后弹窗写明当前篇文件名；取消不动
+      const n52more = await js(`
+        T.click('.titlebar [data-cmd=more]')
+        await T.sleep(250)
+        return [...document.querySelectorAll('.popover.more button')].map((b) => b.textContent)`)
+      const n52moreMsg = await js(`
+        const b = [...document.querySelectorAll('.popover.more button')].find((x) => x.textContent === '删除这篇…')
+        if (!b) return null
+        b.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+        if (document.body.contains(b)) b.click()
+        for (let i = 0; i < 20 && !document.querySelector('.ask-modal'); i++) await T.sleep(50)
+        return document.querySelector('.ask-modal .modal-message')?.textContent || null`)
+      await js(`[...document.querySelectorAll('.ask-modal .btn')].find((b) => b.textContent === '取消').click(); await T.sleep(300); return true`)
+      // 删的不是当前篇：移到回收站、列表刷新，当前篇不变
+      await js(`
+        const li = [...document.querySelectorAll('#filesList .file-item')].find((x) => x.dataset.path === ${JSON.stringify(n52del)})
+        li.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 240, clientY: 240 }))
+        await T.sleep(200)
+        const b = [...document.querySelectorAll('.files-menu button')].find((x) => x.textContent === '删除…')
+        b.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+        if (document.body.contains(b)) b.click()
+        for (let i = 0; i < 20 && !document.querySelector('.ask-modal'); i++) await T.sleep(50)
+        document.querySelector('.ask-modal .btn.primary').click()
+        await T.sleep(300)
+        return true`)
+      const t52 = await waitFor(() => !fs.existsSync(n52del))
+      await waitFor(async () => !(await js(`return [...document.querySelectorAll('#filesList .file-item')].some((x) => x.dataset.path === ${JSON.stringify(n52del)})`)))
+      const n52after = await cur()
+      const n52toast = await js(`return document.querySelector('.toast.show')?.textContent || null`)
+      check('AC-N52', '软件内删除篇目：右键有「删除…」、标题栏「⋯」有「删除这篇…」；弹窗写明文件名；取消后文件不动；删除后移到回收站，删的不是当前篇时只刷新列表',
+        n52menu.includes('删除…') && (n52msg || '').includes('01-甲') && n52cancel.root && n52cancel.trash === 0 &&
+          n52more.includes('删除这篇…') && (n52moreMsg || '').includes('02-乙') &&
+          t52 >= 0 && t52 <= 2000 && !fs.existsSync(n52del) && fake.trashed.some((p) => sameP(p, n52del)) &&
+          sameP(n52after.path, n52cur) && !n52after.dirty && (n52toast || '').includes('已移到回收站'),
+        { menu: n52menu, msg: n52msg, cancel: n52cancel, more: n52more, moreMsg: n52moreMsg, t: t52, after: n52after, toast: n52toast })
+
       // AC-N17 50 篇的文件夹：列出和跳转耗时
       const big = path.join(tmpDir, '五十篇')
       fs.mkdirSync(big, { recursive: true })
